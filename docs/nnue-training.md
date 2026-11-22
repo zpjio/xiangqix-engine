@@ -113,7 +113,7 @@ isready
 
 | 对照 | 怎么测 |
 |------|--------|
-| 旧默认网 vs 新 `.xqnn` | 本仓库 `sprt` / 包装 EvalFile 后对打 |
+| 旧默认网 vs 新 `.xqnn` | 本仓库 `sprt --evalfile1/2`（同二进制换网） |
 | 自训网 vs Fairy 老师 | 外挂 Fairy+CC0 与加载 `.xqnn` 的 xiangqix-engine 对打（固定 movetime/nodes） |
 | 自训网 vs Pikafish | 仅外挂对照；权重不进训练与内置包 |
 
@@ -355,42 +355,90 @@ PY
 
 ---
 
-## 4. 加载与抽检
+## 4. 验收总览（训练完成后做什么）
+
+训练结束产出 `training/nets/genN.xqnn` 后，按 **四级门禁** 验收；前两级不过就不要进 SPRT。
+
+| 级别 | 目的 | 通过标准（经验） |
+|------|------|------------------|
+| L0 文件 | 网能加载 | `EvalFile` 无报错，`isready` → `readyok` |
+| L1 抽检 | 局面/战术不崩 | 开局 eval 量级正常；战术/残局不胡闹 |
+| L2 SPRT | 相对内置默认网有增益 | 固定时限、单线程；Elo 下界 > 0 且 LOS ≳ 95% |
+| L3 对照（可选） | 混古谱 / 相对老师天花板 | 0% vs 15% 古谱；或桌面端 vs Fairy 体感 |
+
+日志建议统一落在 `training/logs/`，文件名带代数与时限，便于回溯。
+
+---
+
+## 5. L0 / L1：加载与抽检
 
 ```text
 setoption name Use NNUE value true
 setoption name EvalFile value training/nets/gen1.xqnn
+isready
 ```
 
-1. 起始局面 `eval` 量级正常  
-2. 战术局面 `go depth 12` / `go movetime 1000`  
-3. 常见例和 / 例胜残局不胡闹  
+交互抽检清单：
 
-桌面端也可在引擎设置里指定 `.xqnn` 做人机抽检。
+1. 起始局面 `eval`：分值量级正常（不要离谱爆炸或恒 0）  
+2. 战术局面 `go depth 12` / `go movetime 1000`：能抓明显得子/杀  
+3. 常见例和 / 例胜残局：不乱送、不无意义长将  
+
+桌面端：引擎设置里指定 `.xqnn`，用人机「入门 / 大师」各打几局做体感抽检。
 
 ---
 
-## 5. SPRT / 验收
+## 6. L2：SPRT（候选网 vs 默认网）
+
+`sprt` 支持 `--evalfile1` / `--evalfile2`，可在**同一二进制**上对比内置默认网与候选 `.xqnn`：
 
 ```bash
-./target/release/xiangqix-engine sprt \
-  --engine1 ./target/release/xiangqix-engine \
-  --engine2 ./target/release/xiangqix-engine \
+BASE=./target/release/xiangqix-engine
+CAND=training/nets/gen1.xqnn
+
+# 默认网 (engine1) vs 候选网 (engine2)
+$BASE sprt \
+  --engine1 "$BASE" \
+  --engine2 "$BASE" \
+  --evalfile2 "$CAND" \
   --games 80 --movetime 80 --threads 1 --concurrency 6 \
-  2>&1 | tee training/logs/sprt-gen1.log
+  2>&1 | tee training/logs/sprt-gen1-vs-default-mt80.log
 ```
 
-**限制**：当前 `sprt` 只设 `Hash`/`Threads`，**不转发 `EvalFile`**。新网 vs 默认网请：
+读结果时注意符号：
 
-1. 用带自动 `EvalFile` 的包装脚本作 `--engine2`，或  
-2. 晋升为发行资源后用旧包 vs 新包对打，或  
-3. 桌面端加载候选网做体感 / 小样本对局  
+- 输出是 **engine1 相对 engine2** 的胜/负/和与 Elo  
+- 上例里候选在 engine2：若候选更强，会看到 engine1 **负 Elo**（或把候选放 `--engine1` + `--evalfile1`，正 Elo 更直观）
 
-通过标准（经验）：固定时限、单线程，Elo 区间下界 > 0 且 LOS 明显。
+推荐固定条件：
+
+- `--threads 1`（避免线程噪声）  
+- 同一 `movetime`（或 `--nodes`）做整代对比  
+- 至少 40–80 局起；接近 0 Elo 时加到 200+ 再下结论  
+
+通过标准（经验）：Elo 95% 区间下界 > 0，且 LOS 明显（≳ 95%）；LLR 越过上界可提前停。
+
+可选：外部工具也可用包装脚本注入 `EvalFile`：
+
+```bash
+python3 scripts/uci-evalfile-wrapper.py \
+  --engine ./target/release/xiangqix-engine \
+  --evalfile training/nets/gen1.xqnn
+```
 
 ---
 
-## 6. 何时加宽 L1
+## 7. L3：对照实验（可选但建议）
+
+1. **古谱混入**：同老师数据下 `0%` vs `15%` 古谱各训一版，再各跑一轮 L2 SPRT，确认混入有增益或不掉分后再固定比例。  
+2. **相对老师天花板**：桌面端外挂 Fairy-Stockfish + CC0 象棋网 vs 内置加载候选 `.xqnn`，短时限小样本；用于估「还差老师多少」，不进发行判决。  
+3. **发行前包装对打**：把候选网打进新包，旧发行包 vs 新包再 SPRT 一次，确认打包路径无回归。
+
+---
+
+
+
+## 8. 何时加宽 L1
 
 1. L1=32 + **老师数据**加大后仍平台 → 加宽到 **128**（必要时 256）  
 2. 改 `L1_SIZE` 后必须重编、重训（旧 `.xqnn` 不兼容）  
@@ -398,7 +446,7 @@ setoption name EvalFile value training/nets/gen1.xqnn
 
 ---
 
-## 7. 发行与合规（必读）
+## 9. 发行与合规（必读）
 
 **可以：**
 
@@ -418,7 +466,7 @@ setoption name EvalFile value training/nets/gen1.xqnn
 
 ---
 
-## 8. 工作流清单
+## 10. 工作流清单
 
 ```text
 [ ] 下载 Fairy 可执行文件 + CC0 象棋 .nnue
@@ -427,7 +475,9 @@ setoption name EvalFile value training/nets/gen1.xqnn
 [ ] 正式 Fairy 采数 → genN-fairy.epd
 [ ] （可选）古谱 raw.epd → filter-classical-epd → filtered.epd → 10–20% 混入
 [ ] tune-nnue → genN.xqnn
-[ ] 抽检 / SPRT 相对基线有增益（含 0% vs 混入对照）
+[ ] L0 加载 + L1 抽检通过
+[ ] L2 SPRT：候选网 vs 默认网有增益（--evalfile2）
+[ ] （建议）L3：0% vs 15% 古谱对照；可选 vs Fairy 体感
 [ ] 记录引擎版本、网文件名、games/movetime/epochs/Elo，并标明标尺 A/B/C
 [ ] 平台期再议 L1 加宽；勿过早 HalfKA
 ```

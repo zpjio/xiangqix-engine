@@ -98,7 +98,18 @@ fn main() -> ExitCode {
                     .unwrap_or(80);
                 MatchLimit::MovetimeMs(ms)
             };
-            run_sprt(&engine1, &engine2, games, limit, threads, concurrency);
+            let eval_file1 = parse_flag(&args, "--evalfile1");
+            let eval_file2 = parse_flag(&args, "--evalfile2");
+            run_sprt(
+                &engine1,
+                &engine2,
+                games,
+                limit,
+                threads,
+                concurrency,
+                eval_file1.as_deref(),
+                eval_file2.as_deref(),
+            );
         }
         Some("datagen") => {
             let games = parse_flag(&args, "--games")
