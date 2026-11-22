@@ -6,6 +6,7 @@ use crate::attacks::{
 };
 use crate::bitboard::{Bitboard, FILE_MASKS};
 use crate::eval::hce::{pst_eg, pst_mg, PIECE_PHASE};
+use crate::eval::nnue::NnueAccumulator;
 use crate::types::{Color, Move, Piece, PieceKind, Square, FILES, NUM_PIECES, NUM_SQUARES, RANKS};
 use crate::zobrist::{piece_key, side_key};
 
@@ -16,6 +17,7 @@ pub enum RepetitionKind {
     None,
     Draw,
     PerpetualCheckBy(Color),
+    PerpetualChaseBy(Color),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +27,8 @@ pub struct HistoryEntry {
     pub is_capture: bool,
     pub gave_check: bool,
     pub mover: Color,
+    pub mv: Move,
+    pub moved: Piece,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +40,7 @@ pub struct UndoInfo {
     pub mg_pst: [i32; 2],
     pub eg_pst: [i32; 2],
     pub phase: i32,
+    pub nnue_acc: NnueAccumulator,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +58,7 @@ pub struct Position {
     pub mg_pst: [i32; 2],
     pub eg_pst: [i32; 2],
     pub phase: i32,
+    pub nnue_acc: NnueAccumulator,
     pub history: Vec<HistoryEntry>,
 }
 
@@ -81,6 +87,7 @@ impl Position {
             mg_pst: [0; 2],
             eg_pst: [0; 2],
             phase: 0,
+            nnue_acc: NnueAccumulator::default(),
             history: Vec::with_capacity(256),
         }
     }
@@ -106,6 +113,7 @@ impl Position {
         self.mg_pst[c] += pst_mg(piece, sq);
         self.eg_pst[c] += pst_eg(piece, sq);
         self.phase += PIECE_PHASE[piece.kind().index()];
+        self.nnue_acc.add_piece(piece, sq);
         if piece.kind() == PieceKind::King {
             self.king_sq[c] = sq;
         }
@@ -124,6 +132,7 @@ impl Position {
         self.mg_pst[c] -= pst_mg(piece, sq);
         self.eg_pst[c] -= pst_eg(piece, sq);
         self.phase -= PIECE_PHASE[piece.kind().index()];
+        self.nnue_acc.remove_piece(piece, sq);
         piece
     }
 
@@ -146,6 +155,7 @@ impl Position {
         self.hash ^= piece_key(piece, from) ^ piece_key(piece, to);
         self.mg_pst[c] += pst_mg(piece, to) - pst_mg(piece, from);
         self.eg_pst[c] += pst_eg(piece, to) - pst_eg(piece, from);
+        self.nnue_acc.move_piece(piece, from, to);
         if piece.kind() == PieceKind::King {
             self.king_sq[c] = to;
         }
@@ -155,11 +165,21 @@ impl Position {
         if fen.contains(['\r', '\n', '\0']) {
             return Err("invalid fen: unexpected control character".into());
         }
-        let mut parts = fen.split_whitespace();
+        let mut parts = fen.split_whitespace().peekable();
         let board_part = parts.next().ok_or_else(|| "missing board".to_string())?;
         let stm_part = parts.next().unwrap_or("w");
-        let _castle = parts.next();
-        let _ep = parts.next();
+        let mut skipped_placeholders = 0u8;
+        while skipped_placeholders < 2 {
+            if parts
+                .peek()
+                .is_some_and(|t| matches!(*t, "-" | "--" | "---"))
+            {
+                parts.next();
+                skipped_placeholders += 1;
+            } else {
+                break;
+            }
+        }
         let half = parts
             .next()
             .unwrap_or("0")
@@ -205,13 +225,16 @@ impl Position {
                     let piece =
                         Piece::from_fen_char(ch).ok_or_else(|| format!("bad piece {ch}"))?;
                     let sq = Square::new(file, fen_rank).ok_or_else(|| "bad square".to_string())?;
-                    pos.put_piece(sq, piece);
                     if piece.kind() == PieceKind::King {
+                        if !crate::bitboard::PALACE_MASK[piece.color().index()].contains(sq) {
+                            return Err("King outside palace in FEN".into());
+                        }
                         match piece.color() {
                             Color::Red => red_kings += 1,
                             Color::Black => black_kings += 1,
                         }
                     }
+                    pos.put_piece(sq, piece);
                     file += 1;
                 }
                 if file > FILES {
@@ -292,15 +315,8 @@ impl Position {
             return true;
         }
         let rook_rays = rook_attacks(sq, self.occ, self.occ_file);
-        if (rook_rays & (rooks | king)).is_not_empty() {
-            // Note: King attacks along rook ray only when on adjacent square or flying-general;
-            // checking exact king adjacency + flying general separately keeps non-king squares exact.
-            if (rook_rays & rooks).is_not_empty() {
-                return true;
-            }
-            if (king_attacks(sq) & king).is_not_empty() {
-                return true;
-            }
+        if (rook_rays & rooks).is_not_empty() || (king_attacks(sq) & king).is_not_empty() {
+            return true;
         }
         if (cannon_capture_attacks(sq, self.occ, self.occ_file) & cannons).is_not_empty() {
             return true;
@@ -348,6 +364,7 @@ impl Position {
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
+            nnue_acc: self.nnue_acc,
         };
 
         let mover = self.side;
@@ -370,16 +387,41 @@ impl Position {
         self.side = mover.opposite();
         self.hash ^= side_key();
 
-        let gave_check = self.is_in_check(self.side);
+        let is_capture = undo.captured.is_some();
+        // Irreversible captures can never belong to a repetition cycle, so only compute
+        // `gave_check` on quiet moves where repetition detection and search reuse it.
+        let gave_check = if is_capture {
+            false
+        } else {
+            self.is_in_check(self.side)
+        };
         self.history.push(HistoryEntry {
             hash: prev_hash,
             halfmove_clock: undo.halfmove_clock,
-            is_capture: undo.captured.is_some(),
+            is_capture,
             gave_check,
             mover,
+            mv,
+            moved,
         });
 
         undo
+    }
+
+    /// True if the most recent move in `history` was a quiet move that gave check.
+    #[inline]
+    pub fn last_move_gave_check(&self) -> bool {
+        self.history.last().is_some_and(|h| h.gave_check)
+    }
+
+    /// True if `self.side` is currently in check, reusing `HistoryEntry::gave_check`
+    /// in `O(1)` when the previous move was a normal quiet move.
+    #[inline]
+    pub fn in_check_current(&self) -> bool {
+        match self.history.last() {
+            Some(h) if !h.is_capture && !h.mv.is_none() => h.gave_check,
+            _ => self.is_in_check(self.side),
+        }
     }
 
     #[inline]
@@ -390,10 +432,14 @@ impl Position {
         self.side = self.side.opposite();
 
         let moved = self.piece_at(to).expect("unmake_move missing dest piece");
-        self.move_piece_quiet(to, from, moved);
+        self.move_piece_board_only(to, from, moved);
 
         if let Some(cap) = undo.captured {
-            self.put_piece(to, cap);
+            self.board[to.index()] = Some(cap);
+            self.bb_pieces[cap.index()].set_bit(to);
+            self.bb_colors[cap.color().index()].set_bit(to);
+            self.occ.set_bit(to);
+            self.occ_file.0 |= 1u128 << to.file_rot_index();
         }
 
         self.halfmove_clock = undo.halfmove_clock;
@@ -402,6 +448,7 @@ impl Position {
         self.mg_pst = undo.mg_pst;
         self.eg_pst = undo.eg_pst;
         self.phase = undo.phase;
+        self.nnue_acc = undo.nnue_acc;
     }
 
     #[inline]
@@ -415,6 +462,7 @@ impl Position {
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
+            nnue_acc: self.nnue_acc,
         };
         let mover = self.side;
         self.side = mover.opposite();
@@ -426,6 +474,8 @@ impl Position {
             is_capture: false,
             gave_check: false,
             mover,
+            mv: Move::NONE,
+            moved: Piece::new(mover, PieceKind::King),
         });
         undo
     }
@@ -448,9 +498,23 @@ impl Position {
             || self.bb_pieces[Piece::new(color, PieceKind::Pawn).index()].is_not_empty()
     }
 
-    /// Detects repetition against `history` since the last irreversible capture.
+    /// Detects repetition against `history` since the last irreversible capture (`search_ply > 0`
+    /// flags 1st repeat inside the search tree and 3-fold across prior game history).
     pub fn repetition_status(&self, search_ply: usize) -> RepetitionKind {
-        if search_ply == 0 || self.history.is_empty() {
+        self.repetition_status_inner(search_ply, false)
+    }
+
+    /// Game-level 3-fold repetition and perpetual check/chase adjudication for self-play / matches.
+    pub fn game_repetition_status(&self) -> RepetitionKind {
+        self.repetition_status_inner(0, true)
+    }
+
+    fn repetition_status_inner(
+        &self,
+        search_ply: usize,
+        allow_root_threefold: bool,
+    ) -> RepetitionKind {
+        if (!allow_root_threefold && search_ply == 0) || self.history.is_empty() {
             return RepetitionKind::None;
         }
         let len = self.history.len();
@@ -471,7 +535,7 @@ impl Position {
                 // In search, even first repeat flags cycle; only enforce 3-fold across game history
                 // when the cycle started before the search root (`distance > search_ply`).
                 let cycle_len = len - i;
-                let inside_search = cycle_len <= search_ply;
+                let inside_search = search_ply > 0 && cycle_len <= search_ply;
                 let mut prior_repeats = 0usize;
                 if !inside_search {
                     let mut j = i;
@@ -481,7 +545,7 @@ impl Position {
                             prior_repeats += 1;
                             break;
                         }
-                        if self.history[j].is_capture {
+                        if self.history[j].is_capture || self.history[j].mv.is_none() {
                             break;
                         }
                     }
@@ -490,27 +554,225 @@ impl Position {
                     return match (us_all_checks, opp_all_checks) {
                         (false, true) => RepetitionKind::PerpetualCheckBy(us.opposite()),
                         (true, false) => RepetitionKind::PerpetualCheckBy(us),
-                        _ => RepetitionKind::Draw,
+                        (false, false) => self.detect_perpetual_chase(i),
+                        (true, true) => RepetitionKind::Draw,
                     };
                 }
             }
-            if entry.is_capture {
+            if entry.is_capture || entry.mv.is_none() {
                 break;
             }
         }
         RepetitionKind::None
     }
 
+    #[inline]
+    fn clone_board_only(&self) -> Self {
+        Self {
+            bb_pieces: self.bb_pieces,
+            bb_colors: self.bb_colors,
+            occ: self.occ,
+            occ_file: self.occ_file,
+            board: self.board,
+            king_sq: self.king_sq,
+            side: self.side,
+            halfmove_clock: self.halfmove_clock,
+            fullmove_number: self.fullmove_number,
+            hash: self.hash,
+            mg_pst: self.mg_pst,
+            eg_pst: self.eg_pst,
+            phase: self.phase,
+            nnue_acc: self.nnue_acc,
+            history: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn move_piece_board_only(&mut self, from: Square, to: Square, piece: Piece) {
+        self.board[from.index()] = None;
+        self.board[to.index()] = Some(piece);
+
+        let delta = (1u128 << from.0) ^ (1u128 << to.0);
+        self.bb_pieces[piece.index()].0 ^= delta;
+        self.bb_colors[piece.color().index()].0 ^= delta;
+        self.occ.0 ^= delta;
+        self.occ_file.0 ^= (1u128 << from.file_rot_index()) ^ (1u128 << to.file_rot_index());
+        if piece.kind() == PieceKind::King {
+            self.king_sq[piece.color().index()] = to;
+        }
+    }
+
+    #[inline]
+    fn capture_pin_safe(&mut self, from: Square, to: Square, mover: Piece, victim: Piece) -> bool {
+        let us = mover.color();
+        self.board[to.index()] = None;
+        self.bb_pieces[victim.index()].clear_bit(to);
+        self.bb_colors[victim.color().index()].clear_bit(to);
+        self.occ.clear_bit(to);
+        self.occ_file.0 &= !(1u128 << to.file_rot_index());
+
+        self.move_piece_board_only(from, to, mover);
+        let safe = !self.is_in_check(us);
+        self.move_piece_board_only(to, from, mover);
+
+        self.board[to.index()] = Some(victim);
+        self.bb_pieces[victim.index()].set_bit(to);
+        self.bb_colors[victim.color().index()].set_bit(to);
+        self.occ.set_bit(to);
+        self.occ_file.0 |= 1u128 << to.file_rot_index();
+        safe
+    }
+
+    fn threatened_enemy_ids(&mut self, ids: &[u8; NUM_SQUARES], attacker_color: Color) -> u32 {
+        let opp = attacker_color.opposite();
+        let opp_king = Piece::new(opp, PieceKind::King);
+        let opp_pawn = Piece::new(opp, PieceKind::Pawn);
+        let our_king = Piece::new(attacker_color, PieceKind::King);
+        let our_pawn = Piece::new(attacker_color, PieceKind::Pawn);
+
+        let mut targets = self.bb_colors[opp.index()] & !self.bb_pieces[opp_king.index()];
+        let uncrossed_pawns = self.bb_pieces[opp_pawn.index()]
+            & match opp {
+                Color::Red => crate::bitboard::RED_HALF,
+                Color::Black => crate::bitboard::BLACK_HALF,
+            };
+        targets &= !uncrossed_pawns;
+
+        let eligible_attackers =
+            self.occ & !(self.bb_pieces[our_king.index()] | self.bb_pieces[our_pawn.index()]);
+
+        let mut all_mask = 0u32;
+
+        for t in targets {
+            let id = ids[t.index()];
+            if id == 0 {
+                continue;
+            }
+            let Some(victim) = self.piece_at(t) else {
+                continue;
+            };
+            let bit = 1u32 << (id - 1);
+            let atts = crate::search::see::attackers_to(
+                self,
+                t,
+                self.occ,
+                self.occ_file,
+                attacker_color,
+                eligible_attackers,
+            );
+            if atts.is_empty() {
+                continue;
+            }
+
+            for from in atts {
+                let Some(mover) = self.piece_at(from) else {
+                    continue;
+                };
+                if !self.capture_pin_safe(from, t, mover, victim) {
+                    continue;
+                }
+                let cap_mv = Move::new(from, t, true);
+                if crate::search::see::see_ge(self, cap_mv, 1) {
+                    all_mask |= bit;
+                    break;
+                }
+            }
+        }
+
+        all_mask
+    }
+
+    fn detect_perpetual_chase(&self, cycle_start: usize) -> RepetitionKind {
+        let len = self.history.len();
+        if cycle_start >= len {
+            return RepetitionKind::Draw;
+        }
+        let mut sim = self.clone_board_only();
+        for entry in self.history[cycle_start..len].iter().rev() {
+            if entry.mv.is_none() || entry.is_capture {
+                return RepetitionKind::Draw;
+            }
+            sim.side = entry.mover;
+            sim.move_piece_board_only(entry.mv.to_sq(), entry.mv.from_sq(), entry.moved);
+        }
+
+        let mut ids = [0u8; NUM_SQUARES];
+        let mut next_id = 1u8;
+        for (sq_idx, slot) in sim.board.iter().enumerate() {
+            if slot.is_some() && next_id <= 32 {
+                ids[sq_idx] = next_id;
+                next_id += 1;
+            }
+        }
+
+        let mut chased = [u32::MAX; 2];
+        let mut had_non_check = [false; 2];
+
+        for entry in &self.history[cycle_start..len] {
+            let mover = entry.mover;
+            let mv = entry.mv;
+            let from = mv.from_sq();
+            let to = mv.to_sq();
+
+            if entry.gave_check {
+                sim.move_piece_board_only(from, to, entry.moved);
+                sim.side = mover.opposite();
+                ids[to.index()] = ids[from.index()];
+                ids[from.index()] = 0;
+                continue;
+            }
+
+            let before_mask = sim.threatened_enemy_ids(&ids, mover);
+            sim.move_piece_board_only(from, to, entry.moved);
+            sim.side = mover.opposite();
+            ids[to.index()] = ids[from.index()];
+            ids[from.index()] = 0;
+
+            let after_mask = sim.threatened_enemy_ids(&ids, mover);
+            let chased_this_ply = after_mask & !before_mask;
+            had_non_check[mover.index()] = true;
+            chased[mover.index()] &= chased_this_ply;
+        }
+
+        let red_foul = had_non_check[Color::Red.index()] && chased[Color::Red.index()] != 0;
+        let black_foul = had_non_check[Color::Black.index()] && chased[Color::Black.index()] != 0;
+        match (red_foul, black_foul) {
+            (true, false) => RepetitionKind::PerpetualChaseBy(Color::Red),
+            (false, true) => RepetitionKind::PerpetualChaseBy(Color::Black),
+            _ => RepetitionKind::Draw,
+        }
+    }
+
     /// Applies a 4-char UCI move string (like `h2e2`) if legal.
     pub fn apply_uci_move(&mut self, uci: &str) -> Result<Move, String> {
+        let Some(parsed) = Move::from_uci(uci) else {
+            return Err(format!("illegal uci move: {uci}"));
+        };
         let mut buf = crate::movegen::MoveList::new();
         crate::movegen::generate_legal(self, &mut buf);
-        for mv in buf.as_slice() {
-            if mv.to_uci().eq_ignore_ascii_case(uci.trim()) {
-                self.make_move(*mv);
-                return Ok(*mv);
+        for &mv in buf.as_slice() {
+            if mv.same_coords(parsed) {
+                self.make_move(mv);
+                return Ok(mv);
             }
         }
         Err(format!("illegal uci move: {uci}"))
+    }
+
+    /// Formats a move `mv` on `self` into 4-character Chinese Xiangqi notation (e.g. `"炮二平五"`).
+    pub fn move_to_chinese(&self, mv: Move) -> Result<String, String> {
+        crate::notation::move_to_chinese(self, mv)
+    }
+
+    /// Parses a 4-character Chinese Xiangqi move string (e.g. `"炮二平五"`, `"马8进7"`) if legal.
+    pub fn parse_chinese_move(&mut self, notation: &str) -> Result<Move, String> {
+        crate::notation::parse_chinese_move(self, notation)
+    }
+
+    /// Applies a 4-character Chinese Xiangqi move string (e.g. `"炮二平五"`) if legal.
+    pub fn apply_chinese_move(&mut self, notation: &str) -> Result<Move, String> {
+        let mv = crate::notation::parse_chinese_move(self, notation)?;
+        self.make_move(mv);
+        Ok(mv)
     }
 }

@@ -85,6 +85,177 @@ fn uci_subprocess_handshake_multipv_and_async_stop() {
     }
     assert!(stopped_best, "expected bestmove after stop");
 
+    // Test go infinite + async stop with Threads = 4 (Lazy SMP)
+    writeln!(stdin, "setoption name Threads value 4").unwrap();
+    writeln!(stdin, "isready").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "readyok");
+
+    writeln!(stdin, "setoption name MultiPV value 1").unwrap();
+    writeln!(stdin, "go infinite").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(80));
+    writeln!(stdin, "stop").unwrap();
+    stdin.flush().unwrap();
+
+    let mut smp_best = false;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim().starts_with("bestmove ") {
+            smp_best = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(smp_best, "expected bestmove after Threads=4 async stop");
+
+    // Test go ponder + ponderhit + searchmoves + eval + stop-then-isready ordering
+    writeln!(stdin, "position startpos").unwrap();
+    writeln!(stdin, "eval").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(
+        line.trim().starts_with("info string eval "),
+        "expected eval info line, got: {line}"
+    );
+
+    writeln!(stdin, "go ponder movetime 30 searchmoves h2e2 b0c2").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    writeln!(stdin, "ponderhit").unwrap();
+    stdin.flush().unwrap();
+
+    let mut ponder_best: Option<String> = None;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("bestmove ") {
+            ponder_best = rest.split_whitespace().next().map(str::to_string);
+            break;
+        }
+        line.clear();
+    }
+    let bm_str = ponder_best.expect("expected bestmove after ponderhit");
+    assert!(
+        bm_str == "h2e2" || bm_str == "b0c2",
+        "expected searchmoves-restricted bestmove, got {bm_str}"
+    );
+
+    // Verify stop -> isready always emits bestmove BEFORE readyok
+    writeln!(stdin, "go infinite").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(30));
+    writeln!(stdin, "stop").unwrap();
+    writeln!(stdin, "isready").unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_bestmove_before_ready = false;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let t = line.trim();
+        if t.starts_with("bestmove ") {
+            saw_bestmove_before_ready = true;
+        } else if t == "readyok" {
+            assert!(
+                saw_bestmove_before_ready,
+                "readyok arrived before bestmove after stop!"
+            );
+            break;
+        }
+        line.clear();
+    }
+
+    // Test OwnBook option returning instant opening book move from startpos
+    writeln!(stdin, "setoption name BookVariety value 0").unwrap();
+    writeln!(stdin, "setoption name OwnBook value true").unwrap();
+    writeln!(stdin, "isready").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "readyok");
+
+    writeln!(stdin, "position startpos").unwrap();
+    writeln!(stdin, "go movetime 50").unwrap();
+    stdin.flush().unwrap();
+
+    let mut book_bm = None;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("bestmove ") {
+            book_bm = rest.split_whitespace().next().map(str::to_string);
+            break;
+        }
+        line.clear();
+    }
+    assert_eq!(book_bm.as_deref(), Some("h2e2"));
+    writeln!(stdin, "setoption name OwnBook value false").unwrap();
+
+    // Test UCI_ShowWDL + `go mate 2` solver mode
+    writeln!(stdin, "setoption name UCI_ShowWDL value true").unwrap();
+    writeln!(
+        stdin,
+        "position fen 3ak4/4p2r1/9/9/9/9/9/9/7R1/3K4R w - - 0 1"
+    )
+    .unwrap();
+    writeln!(stdin, "go mate 2").unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_wdl = false;
+    let mut mate_bm = None;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let t = line.trim();
+        if t.contains(" wdl 1000 0 0 ") {
+            saw_wdl = true;
+        }
+        if let Some(rest) = t.strip_prefix("bestmove ") {
+            mate_bm = rest.split_whitespace().next().map(str::to_string);
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_wdl, "expected wdl 1000 0 0 in UCI_ShowWDL info output");
+    assert_eq!(mate_bm.as_deref(), Some("i0i9"));
+
+    // Test UCCI protocol compatibility (`ucci` -> `ucciok`, `setoption usebook false`, `go time 40`)
+    writeln!(stdin, "ucci").unwrap();
+    stdin.flush().unwrap();
+    let mut saw_ucciok = false;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim() == "ucciok" {
+            saw_ucciok = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ucciok, "expected ucciok response to ucci handshake");
+
+    writeln!(stdin, "uccinewgame").unwrap();
+    writeln!(stdin, "setoption usebook false").unwrap();
+    writeln!(
+        stdin,
+        "position fen rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR r --- 0 1"
+    )
+    .unwrap();
+    writeln!(stdin, "go time 40 increment 10").unwrap();
+    stdin.flush().unwrap();
+
+    let mut ucci_bm = false;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim().starts_with("bestmove ") {
+            ucci_bm = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(ucci_bm, "expected bestmove from UCCI go time command");
+
     writeln!(stdin, "quit").unwrap();
     stdin.flush().unwrap();
     let status = child.wait().unwrap();

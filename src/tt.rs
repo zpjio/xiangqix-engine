@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::types::{score_from_tt, score_to_tt, Move};
 
+pub const EVAL_NONE: i16 = i16::MIN;
+pub const EVAL_NONE_I32: i32 = i16::MIN as i32;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Bound {
@@ -195,8 +198,12 @@ impl TranspositionTable {
         } else {
             mv
         };
-        let tt_score = score_to_tt(score, ply).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let tt_eval = static_eval.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let tt_score = score_to_tt(score, ply).clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
+        let tt_eval = if static_eval == EVAL_NONE_I32 {
+            EVAL_NONE
+        } else {
+            static_eval.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16
+        };
         let new_data = pack_data(stored_mv, tt_score, depth, bound, self.generation, tt_eval);
         entry.data.store(new_data, Ordering::Relaxed);
         entry.key_xor_data.store(key ^ new_data, Ordering::Relaxed);

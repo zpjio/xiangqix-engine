@@ -13,7 +13,9 @@ pub const MAX_PLY: usize = 128;
 pub const INF_SCORE: i32 = 32_000;
 pub const MATE_SCORE: i32 = 30_000;
 pub const MATE_THRESHOLD: i32 = 29_000;
-pub const PERPETUAL_PENALTY: i32 = 1_500;
+/// Perpetual check/chase foul penalty: exceeds any possible material total (~5,400 cp)
+/// while remaining below `MATE_THRESHOLD` so UCI does not report a false `mate in N`.
+pub const PERPETUAL_PENALTY: i32 = 15_000;
 
 #[inline]
 pub const fn score_to_tt(score: i32, ply: usize) -> i32 {
@@ -285,6 +287,24 @@ impl Move {
     #[inline]
     pub const fn raw_without_flags(self) -> u16 {
         self.0 & 0x3fff
+    }
+
+    #[inline]
+    pub const fn same_coords(self, other: Self) -> bool {
+        self.raw_without_flags() == other.raw_without_flags() && !self.is_none()
+    }
+
+    pub fn from_uci(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.len() != 4 {
+            return None;
+        }
+        let from = Square::from_uci(&trimmed[0..2])?;
+        let to = Square::from_uci(&trimmed[2..4])?;
+        if from == to {
+            return None;
+        }
+        Some(Self::new(from, to, false))
     }
 
     pub fn to_uci(self) -> String {

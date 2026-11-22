@@ -1,23 +1,24 @@
-//! Iterative-deepening PVS + Aspiration + QSearch + NMP + RFP + LMR + MultiPV search engine.
+//! Iterative-deepening PVS + Lazy SMP + Aspiration + QSearch(TT+SEE) + NMP/Verif + RFP + Razoring + IIR + LMP + Futility + SEE Pruning + LMR.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::thread;
 
-use crate::eval::{Evaluator, HceEvaluator};
+use crate::book::{OpeningBook, DEFAULT_BOOK};
+use crate::eval::{HceEvaluator, NnueWeights};
 use crate::movegen::{generate_legal, generate_pseudo_legal, MoveList, MAX_MOVES};
 use crate::position::{Position, RepetitionKind};
-use crate::search::ordering::{
-    pick_next, piece_see_value, score_captures, score_moves, SearchHeuristics,
-};
+use crate::search::ordering::{pick_next, score_captures, score_moves, SearchHeuristics};
+use crate::search::see::{piece_see_value, see_ge};
 use crate::search::time::{SearchLimits, TimeManager};
-use crate::tt::{Bound, TranspositionTable};
+use crate::tt::{Bound, TranspositionTable, EVAL_NONE_I32};
 use crate::types::{Move, INF_SCORE, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, PERPETUAL_PENALTY};
 
 static LMR_TABLE: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
     let mut t = [[0i32; 64]; 64];
     for (d, row) in t.iter_mut().enumerate().skip(1) {
         for (m, cell) in row.iter_mut().enumerate().skip(1) {
-            let r = 0.55 + (d as f64).ln() * (m as f64).ln() / 2.25;
+            let r = 0.70 + (d as f64).ln() * (m as f64).ln() / 2.15;
             *cell = (r as i32).max(0);
         }
     }
@@ -31,11 +32,37 @@ pub struct SearchLine {
     pub seldepth: u32,
     pub score_cp: i32,
     pub mate_in: Option<i32>,
+    /// Win / Draw / Loss probabilities in per-mille (`0..=1000`, summing to `1000`).
+    pub wdl: (u32, u32, u32),
     pub nodes: u64,
     pub nps: u64,
     pub hashfull: u32,
     pub time_ms: u64,
     pub pv: Vec<Move>,
+}
+
+/// Phase-calibrated Xiangqi Win / Draw / Loss probability model (`0..=1000` per-mille).
+pub fn compute_wdl(score_cp: i32, mate_in: Option<i32>, phase: i32) -> (u32, u32, u32) {
+    if let Some(m) = mate_in {
+        return if m >= 0 { (1000, 0, 0) } else { (0, 0, 1000) };
+    }
+    if score_cp >= MATE_THRESHOLD {
+        return (1000, 0, 0);
+    }
+    if score_cp <= -MATE_THRESHOLD {
+        return (0, 0, 1000);
+    }
+    let s = score_cp as f64;
+    let p = phase.clamp(0, 32) as f64;
+    // Draw margin widens in low-phase endgames
+    let a = 110.0 + (32.0 - p) * 2.5;
+    let b = 140.0;
+    let win_f = 1.0 / (1.0 + (-(s - a) / b).exp());
+    let loss_f = 1.0 / (1.0 + ((s + a) / b).exp());
+    let w = (win_f * 1000.0).round().clamp(0.0, 1000.0) as u32;
+    let l = (loss_f * 1000.0).round().clamp(0.0, (1000 - w) as f64) as u32;
+    let d = 1000 - w - l;
+    (w, d, l)
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +80,11 @@ pub struct SearchConfig {
     pub multipv: u32,
     pub skill_level: u8,
     pub move_overhead_ms: u64,
+    pub use_nnue: bool,
+    pub own_book: bool,
+    pub book_variety: u8,
+    pub contempt: i32,
+    pub show_wdl: bool,
 }
 
 impl Default for SearchConfig {
@@ -63,6 +95,11 @@ impl Default for SearchConfig {
             multipv: 1,
             skill_level: 20,
             move_overhead_ms: 30,
+            use_nnue: true,
+            own_book: false,
+            book_variety: 50,
+            contempt: 0,
+            show_wdl: false,
         }
     }
 }
@@ -113,7 +150,11 @@ impl PvTable {
 pub struct SearchEngine {
     tt: TranspositionTable,
     heuristics: SearchHeuristics,
+    helper_heuristics: Vec<SearchHeuristics>,
     evaluator: HceEvaluator,
+    custom_nnue: Option<Arc<NnueWeights>>,
+    custom_book: Option<Arc<OpeningBook>>,
+    book_nonce: u64,
     pub config: SearchConfig,
 }
 
@@ -121,14 +162,23 @@ struct SearchWorker<'a> {
     tt: &'a TranspositionTable,
     heuristics: &'a mut SearchHeuristics,
     evaluator: &'a HceEvaluator,
+    use_nnue: bool,
+    custom_nnue: Option<&'a NnueWeights>,
+    contempt: i32,
     tm: &'a TimeManager,
     stop_flag: &'a AtomicBool,
+    helper_stop: Option<&'a AtomicBool>,
+    shared_nodes: Option<&'a AtomicU64>,
+    unflushed_nodes: u64,
+    root_depth: usize,
     pv: PvTable,
     nodes: u64,
     seldepth: u32,
     aborted: bool,
     allow_abort: bool,
     prev_moves: [Option<(usize, usize)>; MAX_PLY],
+    eval_stack: [i32; MAX_PLY],
+    excluded_move: [Move; MAX_PLY],
 }
 
 impl SearchEngine {
@@ -137,9 +187,43 @@ impl SearchEngine {
         Self {
             tt,
             heuristics: SearchHeuristics::new(),
+            helper_heuristics: Vec::new(),
             evaluator: HceEvaluator,
+            custom_nnue: None,
+            custom_book: None,
+            book_nonce: 0,
             config,
         }
+    }
+
+    pub fn load_nnue_file(&mut self, path: &str) -> Result<(), String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<internal>") {
+            self.custom_nnue = None;
+            return Ok(());
+        }
+        let weights = NnueWeights::load_from_file(trimmed)?;
+        self.custom_nnue = Some(Arc::new(weights));
+        Ok(())
+    }
+
+    pub fn load_book_file(&mut self, path: &str) -> Result<(), String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<internal>") {
+            self.custom_book = None;
+            return Ok(());
+        }
+        let book = OpeningBook::load_from_file(trimmed)?;
+        self.custom_book = Some(Arc::new(book));
+        Ok(())
+    }
+
+    /// Evaluates `pos` in centipawns from `pos.side`'s perspective using the engine's active
+    /// hybrid HCE + endgame + NNUE configuration.
+    #[inline]
+    pub fn evaluate_position(&self, pos: &Position) -> i32 {
+        self.evaluator
+            .evaluate_hybrid(pos, self.config.use_nnue, self.custom_nnue.as_deref())
     }
 
     pub fn set_hash_mb(&mut self, hash_mb: usize) {
@@ -150,6 +234,9 @@ impl SearchEngine {
     pub fn clear_hash(&mut self) {
         self.tt.clear();
         self.heuristics.clear();
+        for h in &mut self.helper_heuristics {
+            h.clear();
+        }
     }
 
     pub fn search<F>(
@@ -157,16 +244,30 @@ impl SearchEngine {
         pos: &Position,
         limits: &SearchLimits,
         stop_flag: &Arc<AtomicBool>,
+        on_line: F,
+    ) -> SearchOutcome
+    where
+        F: FnMut(&SearchLine),
+    {
+        self.search_with_ponder(pos, limits, stop_flag, None, on_line)
+    }
+
+    pub fn search_with_ponder<F>(
+        &mut self,
+        pos: &Position,
+        limits: &SearchLimits,
+        stop_flag: &Arc<AtomicBool>,
+        ponder_flag: Option<Arc<AtomicBool>>,
         mut on_line: F,
     ) -> SearchOutcome
     where
         F: FnMut(&SearchLine),
     {
         let mut work_pos = pos.clone();
-        let mut root_moves = MoveList::new();
-        generate_legal(&mut work_pos, &mut root_moves);
+        let mut all_root_moves = MoveList::new();
+        generate_legal(&mut work_pos, &mut all_root_moves);
 
-        if root_moves.len == 0 {
+        if all_root_moves.len == 0 {
             return SearchOutcome {
                 bestmove: Move::NONE,
                 ponder: None,
@@ -175,8 +276,81 @@ impl SearchEngine {
             };
         }
 
+        let mut root_moves = MoveList::new();
+        for &mv in all_root_moves.as_slice() {
+            let allowed = limits.searchmoves.is_empty()
+                || limits.searchmoves.iter().any(|s| mv.same_coords(*s));
+            let banned = limits.banmoves.iter().any(|b| mv.same_coords(*b));
+            if allowed && !banned {
+                root_moves.push(mv);
+            }
+        }
+        if root_moves.len == 0 {
+            root_moves = all_root_moves;
+        }
+
+        if self.config.own_book
+            && limits.searchmoves.is_empty()
+            && limits.mate.is_none()
+            && !limits.infinite
+            && !limits.ponder
+            && pos.history.len() <= 20
+        {
+            let book = self.custom_book.as_deref().unwrap_or(&*DEFAULT_BOOK);
+            let variety_seed = if self.config.book_variety == 0 {
+                0
+            } else {
+                self.book_nonce = self.book_nonce.wrapping_add(1);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as u64)
+                    .unwrap_or(0);
+                self.book_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ nanos
+            };
+            if let Some(bm) = book.probe(pos, variety_seed) {
+                if root_moves.as_slice().iter().any(|m| m.same_coords(bm)) {
+                    let score_cp = self.evaluator.evaluate_hybrid(
+                        pos,
+                        self.config.use_nnue,
+                        self.custom_nnue.as_deref(),
+                    );
+                    let line = SearchLine {
+                        multipv: 1,
+                        depth: 1,
+                        seldepth: 1,
+                        score_cp,
+                        mate_in: None,
+                        wdl: compute_wdl(score_cp, None, pos.phase),
+                        nodes: 1,
+                        nps: 1000,
+                        hashfull: self.tt.hashfull(),
+                        time_ms: 0,
+                        pv: vec![bm],
+                    };
+                    on_line(&line);
+                    return SearchOutcome {
+                        bestmove: bm,
+                        ponder: None,
+                        lines: vec![line],
+                        nodes: 1,
+                    };
+                }
+            }
+        }
+
         self.tt.new_search();
         self.heuristics.decay_history();
+
+        let num_threads = self.config.threads.clamp(1, 64);
+        if num_threads > 1 {
+            if self.helper_heuristics.len() < num_threads - 1 {
+                self.helper_heuristics
+                    .resize_with(num_threads - 1, SearchHeuristics::new);
+            }
+            for h in self.helper_heuristics.iter_mut().take(num_threads - 1) {
+                h.decay_history();
+            }
+        }
 
         let mut eff_limits = limits.clone();
         eff_limits.move_overhead_ms = self.config.move_overhead_ms;
@@ -196,7 +370,8 @@ impl SearchEngine {
             );
         }
 
-        let tm = TimeManager::new(&eff_limits, work_pos.side, default_depth);
+        let tm =
+            TimeManager::new_with_ponder(&eff_limits, work_pos.side, default_depth, ponder_flag);
         let req_multipv = self.config.multipv.clamp(1, 10) as usize;
         let active_pvs = if skill < 20 && req_multipv == 1 {
             root_moves.len.min(4)
@@ -204,178 +379,306 @@ impl SearchEngine {
             req_multipv.min(root_moves.len)
         };
 
+        let tt_ref = &self.tt;
+        let eval_ref = &self.evaluator;
+        let use_nnue = self.config.use_nnue;
+        let custom_nnue_ref = self.custom_nnue.as_deref();
+        let contempt = self.config.contempt.clamp(-100, 100);
+        let root_phase = work_pos.phase;
+        let main_heur = &mut self.heuristics;
+        let helper_heurs = &mut self.helper_heuristics[..num_threads.saturating_sub(1)];
+
         let mut best_lines: Vec<SearchLine> = Vec::with_capacity(active_pvs);
         let mut total_nodes = 0u64;
-        let mut prev_scores = vec![0i32; active_pvs];
 
-        let mut worker = SearchWorker {
-            tt: &self.tt,
-            heuristics: &mut self.heuristics,
-            evaluator: &self.evaluator,
-            tm: &tm,
-            stop_flag: stop_flag.as_ref(),
-            pv: PvTable::new(),
-            nodes: 0,
-            seldepth: 0,
-            aborted: false,
-            allow_abort: false,
-            prev_moves: [None; MAX_PLY],
-        };
+        let shared_nodes = AtomicU64::new(0);
+        let helper_stop = AtomicBool::new(false);
+        let use_smp = num_threads > 1;
 
-        for depth in 1..=tm.max_depth() {
-            if depth > 1 && tm.should_stop_soft(depth, worker.nodes, stop_flag.as_ref()) {
-                break;
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(helper_heurs.len());
+            for (idx, h_heur) in helper_heurs.iter_mut().enumerate() {
+                let tid = idx + 1;
+                let mut h_pos = work_pos.clone();
+                let h_root = root_moves.clone();
+                let tm_ref = &tm;
+                let stop_ref = stop_flag.as_ref();
+                let hs_ref = &helper_stop;
+                let sn_ref = &shared_nodes;
+
+                handles.push(scope.spawn(move || {
+                    let mut worker = SearchWorker {
+                        tt: tt_ref,
+                        heuristics: h_heur,
+                        evaluator: eval_ref,
+                        use_nnue,
+                        custom_nnue: custom_nnue_ref,
+                        contempt,
+                        tm: tm_ref,
+                        stop_flag: stop_ref,
+                        helper_stop: Some(hs_ref),
+                        shared_nodes: Some(sn_ref),
+                        unflushed_nodes: 0,
+                        root_depth: 1,
+                        pv: PvTable::new(),
+                        nodes: 0,
+                        seldepth: 0,
+                        aborted: false,
+                        allow_abort: true,
+                        prev_moves: [None; MAX_PLY],
+                        eval_stack: [EVAL_NONE_I32; MAX_PLY],
+                        excluded_move: [Move::NONE; MAX_PLY],
+                    };
+                    worker.run_helper(&mut h_pos, &h_root, tid);
+                    worker.flush_nodes();
+                }));
             }
 
-            // Never abort depth 1 unless already empty; guarantees at least 1 full iteration.
-            worker.allow_abort = depth > 1;
-            let mut excluded = Vec::with_capacity(active_pvs);
-            let mut iter_lines = Vec::with_capacity(active_pvs);
+            let mut worker = SearchWorker {
+                tt: tt_ref,
+                heuristics: main_heur,
+                evaluator: eval_ref,
+                use_nnue,
+                custom_nnue: custom_nnue_ref,
+                contempt,
+                tm: &tm,
+                stop_flag: stop_flag.as_ref(),
+                helper_stop: if use_smp { Some(&helper_stop) } else { None },
+                shared_nodes: if use_smp { Some(&shared_nodes) } else { None },
+                unflushed_nodes: 0,
+                root_depth: 1,
+                pv: PvTable::new(),
+                nodes: 0,
+                seldepth: 0,
+                aborted: false,
+                allow_abort: false,
+                prev_moves: [None; MAX_PLY],
+                eval_stack: [EVAL_NONE_I32; MAX_PLY],
+                excluded_move: [Move::NONE; MAX_PLY],
+            };
 
-            for pv_idx in 0..active_pvs {
-                worker.seldepth = depth;
-                let mut alpha = -INF_SCORE;
-                let mut beta = INF_SCORE;
-                let mut delta = 35;
+            let mut prev_scores = vec![0i32; active_pvs];
+            let mut prev_pv_moves = vec![Move::NONE; active_pvs];
+            let mut prev_best = Move::NONE;
+            let mut prev_main_score = 0i32;
+            let mut stability = 0u32;
 
-                if depth >= 5 && pv_idx == 0 && prev_scores[0].abs() < MATE_THRESHOLD - 100 {
-                    alpha = (prev_scores[0] - delta).max(-INF_SCORE);
-                    beta = (prev_scores[0] + delta).min(INF_SCORE);
+            for depth in 1..=tm.max_depth() {
+                let cur_nodes = worker.effective_total_nodes();
+                let scale_pct = if depth <= 4 {
+                    100
+                } else if best_lines.first().and_then(|l| l.pv.first()).copied() != Some(prev_best)
+                    || best_lines
+                        .first()
+                        .is_some_and(|l| l.score_cp <= prev_main_score - 35)
+                {
+                    145
+                } else if stability >= 5 {
+                    75
+                } else {
+                    100
+                };
+
+                if depth > 1
+                    && tm.should_stop_soft_scaled(depth, cur_nodes, stop_flag.as_ref(), scale_pct)
+                {
+                    break;
                 }
 
-                let (mut best_mv, score) = loop {
-                    worker.aborted = false;
-                    let (mv, sc) = worker.search_root(
-                        &mut work_pos,
-                        &root_moves,
-                        &excluded,
-                        depth as i32,
-                        alpha,
-                        beta,
-                    );
-                    if worker.aborted {
+                // Never abort depth 1 so at least 1 complete iteration is produced.
+                worker.allow_abort = depth > 1;
+                worker.root_depth = depth as usize;
+                let mut excluded = Vec::with_capacity(active_pvs);
+                let mut iter_lines = Vec::with_capacity(active_pvs);
+
+                for pv_idx in 0..active_pvs {
+                    worker.seldepth = depth;
+                    let mut alpha = -INF_SCORE;
+                    let mut beta = INF_SCORE;
+                    let mut delta = 25;
+                    let mut pv_hint = prev_pv_moves[pv_idx];
+
+                    if depth >= 4 && pv_idx == 0 && prev_scores[0].abs() < MATE_THRESHOLD - 100 {
+                        alpha = (prev_scores[0] - delta).max(-INF_SCORE);
+                        beta = (prev_scores[0] + delta).min(INF_SCORE);
+                    }
+
+                    let (mut best_mv, score) = loop {
+                        worker.aborted = false;
+                        let (mv, sc) = worker.search_root(
+                            &mut work_pos,
+                            &root_moves,
+                            &excluded,
+                            pv_hint,
+                            depth as i32,
+                            alpha,
+                            beta,
+                        );
+                        if worker.aborted {
+                            break (mv, sc);
+                        }
+                        if sc <= alpha && alpha > -INF_SCORE {
+                            beta = (alpha + beta) / 2;
+                            delta = delta * 2 + 10;
+                            alpha = if delta >= 800 {
+                                -INF_SCORE
+                            } else {
+                                (sc - delta).max(-INF_SCORE)
+                            };
+                            continue;
+                        }
+                        if sc >= beta && beta < INF_SCORE {
+                            if !mv.is_none() {
+                                pv_hint = mv;
+                            }
+                            delta = delta * 2 + 10;
+                            beta = if delta >= 800 {
+                                INF_SCORE
+                            } else {
+                                (sc + delta).min(INF_SCORE)
+                            };
+                            continue;
+                        }
                         break (mv, sc);
+                    };
+
+                    if worker.aborted {
+                        break;
                     }
-                    if sc <= alpha && alpha > -INF_SCORE {
-                        delta = (delta * 2).min(4000);
-                        alpha = if delta >= 4000 {
-                            -INF_SCORE
-                        } else {
-                            (sc - delta).max(-INF_SCORE)
-                        };
-                        continue;
+
+                    if best_mv.is_none() {
+                        if let Some(&fallback) =
+                            root_moves.as_slice().iter().find(|m| !excluded.contains(m))
+                        {
+                            best_mv = fallback;
+                        }
                     }
-                    if sc >= beta && beta < INF_SCORE {
-                        delta = (delta * 2).min(4000);
-                        beta = if delta >= 4000 {
-                            INF_SCORE
-                        } else {
-                            (sc + delta).min(INF_SCORE)
-                        };
-                        continue;
+                    if !best_mv.is_none() {
+                        excluded.push(best_mv);
                     }
-                    break (mv, sc);
-                };
+                    prev_scores[pv_idx] = score;
+                    prev_pv_moves[pv_idx] = best_mv;
+
+                    let mut pv_vec = worker.pv.root_pv();
+                    if pv_vec.is_empty() && !best_mv.is_none() {
+                        pv_vec.push(best_mv);
+                    }
+
+                    let report_nodes = worker.effective_total_nodes();
+                    let elapsed_ms = tm.elapsed_ms();
+                    let secs = tm.elapsed().as_secs_f64();
+                    let nps = if secs > 0.000_1 {
+                        (report_nodes as f64 / secs) as u64
+                    } else {
+                        report_nodes.saturating_mul(1000)
+                    };
+                    let mate_in = if score >= MATE_THRESHOLD {
+                        let plies = (MATE_SCORE - score).max(1);
+                        Some((plies + 1) / 2)
+                    } else if score <= -MATE_THRESHOLD {
+                        let plies = (MATE_SCORE + score).max(1);
+                        Some(-((plies + 1) / 2))
+                    } else {
+                        None
+                    };
+
+                    iter_lines.push(SearchLine {
+                        multipv: (pv_idx as u32) + 1,
+                        depth,
+                        seldepth: worker.seldepth.max(depth),
+                        score_cp: score,
+                        mate_in,
+                        wdl: compute_wdl(score, mate_in, root_phase),
+                        nodes: report_nodes,
+                        nps,
+                        hashfull: tt_ref.hashfull(),
+                        time_ms: elapsed_ms,
+                        pv: pv_vec,
+                    });
+                }
 
                 if worker.aborted {
                     break;
                 }
 
-                if best_mv.is_none() {
-                    if let Some(&fallback) =
-                        root_moves.as_slice().iter().find(|m| !excluded.contains(m))
-                    {
-                        best_mv = fallback;
+                iter_lines.sort_by_key(|a| std::cmp::Reverse(a.score_cp));
+                for (i, line) in iter_lines.iter_mut().enumerate() {
+                    line.multipv = (i as u32) + 1;
+                }
+                if let Some(first) = iter_lines.first() {
+                    let cur_bm = first.pv.first().copied().unwrap_or(Move::NONE);
+                    if cur_bm == prev_best && !cur_bm.is_none() {
+                        stability += 1;
+                    } else {
+                        stability = 0;
                     }
-                }
-                if !best_mv.is_none() {
-                    excluded.push(best_mv);
-                }
-                prev_scores[pv_idx] = score;
-
-                let mut pv_vec = worker.pv.root_pv();
-                if pv_vec.is_empty() && !best_mv.is_none() {
-                    pv_vec.push(best_mv);
+                    prev_best = cur_bm;
+                    prev_main_score = first.score_cp;
                 }
 
-                let elapsed_ms = tm.elapsed_ms();
-                let secs = tm.elapsed().as_secs_f64();
-                let nps = if secs > 0.000_1 {
-                    (worker.nodes as f64 / secs) as u64
-                } else {
-                    worker.nodes.saturating_mul(1000)
-                };
-                let mate_in = if score >= MATE_THRESHOLD {
-                    let plies = (MATE_SCORE - score).max(1);
-                    Some((plies + 1) / 2)
-                } else if score <= -MATE_THRESHOLD {
-                    let plies = (MATE_SCORE + score).max(1);
-                    Some(-((plies + 1) / 2))
-                } else {
-                    None
-                };
-
-                iter_lines.push(SearchLine {
-                    multipv: (pv_idx as u32) + 1,
-                    depth,
-                    seldepth: worker.seldepth.max(depth),
-                    score_cp: score,
-                    mate_in,
-                    nodes: worker.nodes,
-                    nps,
-                    hashfull: self.tt.hashfull(),
-                    time_ms: elapsed_ms,
-                    pv: pv_vec,
-                });
-            }
-
-            if worker.aborted {
-                break;
-            }
-
-            iter_lines.sort_by_key(|a| std::cmp::Reverse(a.score_cp));
-            for (i, line) in iter_lines.iter_mut().enumerate() {
-                line.multipv = (i as u32) + 1;
-            }
-            if skill == 20 || req_multipv > 1 {
-                for line in &iter_lines {
-                    on_line(line);
+                if skill == 20 || req_multipv > 1 {
+                    for line in &iter_lines {
+                        on_line(line);
+                    }
+                } else if let Some(first) = iter_lines.first() {
+                    on_line(first);
                 }
-            } else if let Some(first) = iter_lines.first() {
-                on_line(first);
-            }
-            best_lines = iter_lines;
-            total_nodes = worker.nodes;
+                best_lines = iter_lines;
 
-            // Stop early on forced mate found unless infinite mode.
-            if !limits.infinite
-                && limits.depth.is_none()
-                && best_lines
-                    .first()
-                    .and_then(|l| l.mate_in)
-                    .is_some_and(|m| m.abs() * 2 <= depth as i32)
-            {
-                break;
+                if let Some(target_mate) = limits.mate {
+                    if best_lines
+                        .first()
+                        .and_then(|l| l.mate_in)
+                        .is_some_and(|m| m > 0 && (m as u32) <= target_mate)
+                    {
+                        break;
+                    }
+                } else if !limits.infinite
+                    && !tm.is_pondering()
+                    && limits.depth.is_none()
+                    && best_lines
+                        .first()
+                        .and_then(|l| l.mate_in)
+                        .is_some_and(|m| m.abs() * 2 <= depth as i32)
+                {
+                    break;
+                }
             }
-        }
+
+            worker.flush_nodes();
+            if use_smp {
+                helper_stop.store(true, Ordering::Relaxed);
+                for h in handles {
+                    let _ = h.join();
+                }
+                total_nodes = shared_nodes.load(Ordering::Relaxed);
+                for line in &mut best_lines {
+                    line.nodes = total_nodes;
+                }
+            } else {
+                total_nodes = worker.nodes;
+            }
+        });
 
         if best_lines.is_empty() {
             let fallback = root_moves.as_slice()[0];
+            let n = total_nodes.max(1);
             let line = SearchLine {
                 multipv: 1,
                 depth: 1,
                 seldepth: 1,
                 score_cp: 0,
                 mate_in: None,
-                nodes: worker.nodes.max(1),
-                nps: worker.nodes.max(1),
+                wdl: compute_wdl(0, None, root_phase),
+                nodes: n,
+                nps: n,
                 hashfull: self.tt.hashfull(),
                 time_ms: tm.elapsed_ms(),
                 pv: vec![fallback],
             };
             on_line(&line);
             best_lines.push(line);
-            total_nodes = worker.nodes.max(1);
+            total_nodes = n;
         }
 
         let picked_line = if skill < 20 && best_lines.len() > 1 {
@@ -435,11 +738,142 @@ fn pick_skill_line(lines: &[SearchLine], skill: u8, seed: u64) -> &SearchLine {
 }
 
 impl<'a> SearchWorker<'a> {
+    #[inline]
+    fn evaluate_pos(&self, pos: &Position) -> i32 {
+        self.evaluator
+            .evaluate_hybrid(pos, self.use_nnue, self.custom_nnue)
+    }
+
+    /// Evaluates a draw from the perspective of `pos.side` at `ply`, applying root `contempt`.
+    #[inline]
+    fn draw_score(&self, ply: usize) -> i32 {
+        if (ply & 1) == 1 {
+            self.contempt
+        } else {
+            -self.contempt
+        }
+    }
+
+    #[inline]
+    fn bump_node(&mut self) {
+        self.nodes += 1;
+        if let Some(shared) = self.shared_nodes {
+            self.unflushed_nodes += 1;
+            if (self.unflushed_nodes & 1023) == 0 {
+                shared.fetch_add(1024, Ordering::Relaxed);
+                self.unflushed_nodes = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_nodes(&mut self) {
+        if let Some(shared) = self.shared_nodes {
+            if self.unflushed_nodes > 0 {
+                shared.fetch_add(self.unflushed_nodes, Ordering::Relaxed);
+                self.unflushed_nodes = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_total_nodes(&self) -> u64 {
+        match self.shared_nodes {
+            Some(shared) => shared.load(Ordering::Relaxed) + self.unflushed_nodes,
+            None => self.nodes,
+        }
+    }
+
+    #[inline]
+    fn should_abort(&self) -> bool {
+        if !self.allow_abort {
+            return false;
+        }
+        if let Some(hs) = self.helper_stop {
+            if hs.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        let stop =
+            self.tm
+                .should_stop_hard(self.nodes, self.effective_total_nodes(), self.stop_flag);
+        if stop {
+            if let Some(hs) = self.helper_stop {
+                hs.store(true, Ordering::Relaxed);
+            }
+        }
+        stop
+    }
+
+    fn run_helper(&mut self, pos: &mut Position, root_moves: &MoveList, tid: usize) {
+        let mut prev_score = 0i32;
+        let mut pv_hint = Move::NONE;
+        for depth in 1..=self.tm.max_depth() {
+            if self.should_abort() {
+                break;
+            }
+            if depth >= 3 && (depth as usize + tid).is_multiple_of(2) {
+                continue;
+            }
+            self.root_depth = depth as usize;
+            self.seldepth = depth;
+            let mut alpha = -INF_SCORE;
+            let mut beta = INF_SCORE;
+            let mut delta = 25 + ((tid % 4) as i32) * 8;
+
+            if depth >= 4 && prev_score.abs() < MATE_THRESHOLD - 100 {
+                alpha = (prev_score - delta).max(-INF_SCORE);
+                beta = (prev_score + delta).min(INF_SCORE);
+            }
+
+            let (best_mv, score) = loop {
+                self.aborted = false;
+                let (mv, sc) =
+                    self.search_root(pos, root_moves, &[], pv_hint, depth as i32, alpha, beta);
+                if self.aborted {
+                    break (mv, sc);
+                }
+                if sc <= alpha && alpha > -INF_SCORE {
+                    beta = (alpha + beta) / 2;
+                    delta = delta * 2 + 10;
+                    alpha = if delta >= 800 {
+                        -INF_SCORE
+                    } else {
+                        (sc - delta).max(-INF_SCORE)
+                    };
+                    continue;
+                }
+                if sc >= beta && beta < INF_SCORE {
+                    if !mv.is_none() {
+                        pv_hint = mv;
+                    }
+                    delta = delta * 2 + 10;
+                    beta = if delta >= 800 {
+                        INF_SCORE
+                    } else {
+                        (sc + delta).min(INF_SCORE)
+                    };
+                    continue;
+                }
+                break (mv, sc);
+            };
+            if self.aborted {
+                break;
+            }
+            if !best_mv.is_none() {
+                pv_hint = best_mv;
+            }
+            prev_score = score;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_root(
         &mut self,
         pos: &mut Position,
         root_moves: &MoveList,
         excluded: &[Move],
+        pv_hint: Move,
         depth: i32,
         mut alpha: i32,
         beta: i32,
@@ -453,6 +887,14 @@ impl<'a> SearchWorker<'a> {
             .map(|p| p.mv)
             .unwrap_or(Move::NONE);
         score_moves(pos, &moves, &mut scores, tt_move, self.heuristics, 0, None);
+        if !pv_hint.is_none() {
+            for (i, &mv) in moves.as_slice().iter().enumerate() {
+                if mv == pv_hint {
+                    scores[i] = 3_000_000;
+                    break;
+                }
+            }
+        }
 
         let mut best_move = Move::NONE;
         let mut best_score = -INF_SCORE;
@@ -470,16 +912,12 @@ impl<'a> SearchWorker<'a> {
             self.prev_moves[0] = Some((moved_piece.index(), mv.to_sq().index()));
 
             let undo = pos.make_move(mv);
-            let gives_check = pos.is_in_check(pos.side);
-            let ext = i32::from(gives_check);
-
             let score = if searched == 0 {
-                -self.alphabeta(pos, depth - 1 + ext, -beta, -alpha, 1, false, true)
+                -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true)
             } else {
-                let mut s =
-                    -self.alphabeta(pos, depth - 1 + ext, -alpha - 1, -alpha, 1, false, false);
+                let mut s = -self.alphabeta(pos, depth - 1, -alpha - 1, -alpha, 1, false, false);
                 if !self.aborted && s > alpha && s < beta {
-                    s = -self.alphabeta(pos, depth - 1 + ext, -beta, -alpha, 1, false, true);
+                    s = -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true);
                 }
                 s
             };
@@ -511,7 +949,7 @@ impl<'a> SearchWorker<'a> {
             } else {
                 Bound::Upper
             };
-            let se = self.evaluator.evaluate(pos);
+            let se = self.evaluate_pos(pos);
             self.tt
                 .store(pos.hash, best_move, best_score, se, depth as u8, bound, 0);
         }
@@ -532,20 +970,20 @@ impl<'a> SearchWorker<'a> {
     ) -> i32 {
         self.pv.clear_ply(ply);
 
-        if self.allow_abort && self.tm.should_stop_hard(self.nodes, self.stop_flag) {
+        if self.should_abort() {
             self.aborted = true;
             return 0;
         }
 
         if ply >= MAX_PLY - 1 {
-            return self.evaluator.evaluate(pos);
+            return self.evaluate_pos(pos);
         }
 
         if ply > 0 {
             match pos.repetition_status(ply) {
                 RepetitionKind::None => {}
-                RepetitionKind::Draw => return 0,
-                RepetitionKind::PerpetualCheckBy(c) => {
+                RepetitionKind::Draw => return self.draw_score(ply),
+                RepetitionKind::PerpetualCheckBy(c) | RepetitionKind::PerpetualChaseBy(c) => {
                     return if c == pos.side {
                         -PERPETUAL_PENALTY
                     } else {
@@ -554,20 +992,24 @@ impl<'a> SearchWorker<'a> {
                 }
             }
             if pos.halfmove_clock >= 120 {
-                return 0;
+                return self.draw_score(ply);
             }
         }
 
-        let in_check = pos.is_in_check(pos.side);
-        if in_check && depth < 60 && ply < MAX_PLY / 2 {
+        let in_check = if ply > 0 {
+            pos.in_check_current()
+        } else {
+            pos.is_in_check(pos.side)
+        };
+        if in_check && depth < 60 && ply < (self.root_depth * 2).min(MAX_PLY - 4) {
             depth += 1;
         }
 
         if depth <= 0 {
-            return self.qsearch(pos, alpha, beta, ply);
+            return self.qsearch(pos, alpha, beta, ply, pv_node);
         }
 
-        self.nodes += 1;
+        self.bump_node();
         if (ply as u32) > self.seldepth {
             self.seldepth = ply as u32;
         }
@@ -579,9 +1021,16 @@ impl<'a> SearchWorker<'a> {
             return r_alpha;
         }
 
+        let singular_excluded = self.excluded_move[ply];
+
         // Transposition Table probe
         let mut tt_move = Move::NONE;
-        if let Some(hit) = self.tt.probe(pos.hash, ply) {
+        let tt_hit = if singular_excluded.is_none() {
+            self.tt.probe(pos.hash, ply)
+        } else {
+            None
+        };
+        if let Some(hit) = tt_hit {
             tt_move = hit.mv;
             if !pv_node && (hit.depth as i32) >= depth {
                 match hit.bound {
@@ -593,32 +1042,75 @@ impl<'a> SearchWorker<'a> {
             }
         }
 
-        let static_eval = if in_check {
-            -INF_SCORE
-        } else {
-            self.evaluator.evaluate(pos)
-        };
-
-        // Reverse Futility Pruning
-        if !pv_node
-            && !in_check
-            && depth <= 5
-            && beta.abs() < MATE_THRESHOLD
-            && static_eval - 95 * depth >= beta
-        {
-            return static_eval;
+        // Internal Iterative Reduction when TT move is absent at high depth
+        if depth >= 4 && tt_move.is_none() && !in_check && singular_excluded.is_none() {
+            depth -= 1;
         }
 
-        // Null Move Pruning
+        let tt_eval = tt_hit
+            .map(|h| h.static_eval as i32)
+            .unwrap_or(EVAL_NONE_I32);
+        let static_eval = if in_check {
+            EVAL_NONE_I32
+        } else if tt_eval != EVAL_NONE_I32 {
+            tt_eval
+        } else {
+            self.evaluate_pos(pos)
+        };
+        self.eval_stack[ply] = static_eval;
+
+        let improving = if in_check {
+            false
+        } else if ply >= 2 && self.eval_stack[ply - 2] != EVAL_NONE_I32 {
+            static_eval > self.eval_stack[ply - 2]
+        } else if ply >= 4 && self.eval_stack[ply - 4] != EVAL_NONE_I32 {
+            static_eval > self.eval_stack[ply - 4]
+        } else {
+            false
+        };
+
+        // Reverse Futility Pruning (with Improving margin; guard depth == 1 bare-king stalemate)
+        if !pv_node
+            && !in_check
+            && singular_excluded.is_none()
+            && depth <= 6
+            && beta.abs() < MATE_THRESHOLD
+            && (depth >= 2 || pos.has_attacking_material(pos.side))
+        {
+            let margin = 105 * depth - 35 * i32::from(improving);
+            if static_eval - margin >= beta {
+                return static_eval;
+            }
+        }
+
+        // Razoring into QSearch at shallow non-PV nodes
+        if !pv_node
+            && !in_check
+            && singular_excluded.is_none()
+            && depth <= 3
+            && alpha.abs() < MATE_THRESHOLD
+            && static_eval + 220 * depth <= alpha
+        {
+            let q = self.qsearch(pos, alpha, alpha + 1, ply, false);
+            if self.aborted {
+                return 0;
+            }
+            if q <= alpha {
+                return q;
+            }
+        }
+
+        // Null Move Pruning (with verification at high depth to prevent endgame zugzwang errors)
         if !pv_node
             && !in_check
             && !null_moved
+            && singular_excluded.is_none()
             && depth >= 3
             && static_eval >= beta
             && beta.abs() < MATE_THRESHOLD
             && pos.has_attacking_material(pos.side)
         {
-            let r = 2 + i32::from(depth >= 6);
+            let r = 2 + depth / 3 + ((static_eval - beta) / 220).clamp(0, 2);
             let null_undo = pos.make_null_move();
             self.prev_moves[ply] = None;
             let score = -self.alphabeta(pos, depth - 1 - r, -beta, -beta + 1, ply + 1, true, false);
@@ -627,7 +1119,17 @@ impl<'a> SearchWorker<'a> {
                 return 0;
             }
             if score >= beta {
-                return if score >= MATE_THRESHOLD { beta } else { score };
+                if depth >= 12 {
+                    let v = self.alphabeta(pos, depth - r - 1, beta - 1, beta, ply, true, false);
+                    if self.aborted {
+                        return 0;
+                    }
+                    if v >= beta {
+                        return if v >= MATE_THRESHOLD { beta } else { v };
+                    }
+                } else {
+                    return if score >= MATE_THRESHOLD { beta } else { score };
+                }
             }
         }
 
@@ -657,41 +1159,114 @@ impl<'a> SearchWorker<'a> {
         let mut quiet_tried = [Move::NONE; MAX_MOVES];
         let mut quiet_pieces = [0usize; MAX_MOVES];
         let mut quiet_len = 0usize;
+        let mut caps_tried = [(0usize, 0usize, 0usize); MAX_MOVES];
+        let mut cap_len = 0usize;
 
         for i in 0..moves.len {
             pick_next(&mut moves, &mut scores, i);
             let mv = moves.moves[i];
+            if mv == singular_excluded {
+                continue;
+            }
             let moved_piece = pos.piece_at(mv.from_sq()).expect("moved piece");
-            let is_cap = mv.is_capture();
+            let victim_kind = pos.piece_at(mv.to_sq()).map(|p| p.kind());
+            let is_cap = victim_kind.is_some();
+            let can_prune = !pv_node
+                && !in_check
+                && legal_count > 0
+                && best_score > -MATE_THRESHOLD
+                && mv != tt_move;
 
-            let undo = pos.make_move(mv);
-            if pos.kings_facing() || pos.is_in_check(us) {
+            // Pre-compute SEE pruning condition before mutating board state (`pos` untouched).
+            let mut prune_move = false;
+            if can_prune {
+                if is_cap {
+                    prune_move = depth <= 5 && !see_ge(pos, mv, -110 * depth);
+                } else if scores[i] < 700_000 {
+                    let lmp = depth <= 5
+                        && (quiet_len as i32) >= (3 + depth * depth) / (2 - i32::from(improving));
+                    let fp = depth <= 6
+                        && alpha.abs() < MATE_THRESHOLD
+                        && static_eval + 110 + 95 * depth <= alpha;
+                    prune_move = lmp || fp || (depth <= 4 && !see_ge(pos, mv, -35 * depth * depth));
+                }
+            }
+
+            let mut undo = pos.make_move(mv);
+            if pos.is_in_check(us) {
                 pos.unmake_move(mv, undo);
                 continue;
             }
 
+            let gives_check = if is_cap {
+                prune_move && pos.is_in_check(pos.side)
+            } else {
+                pos.last_move_gave_check()
+            };
+            if prune_move && !gives_check {
+                pos.unmake_move(mv, undo);
+                continue;
+            }
+
+            // Singular Extension verification for TT move at deep nodes
+            let mut extension = 0i32;
+            if mv == tt_move
+                && singular_excluded.is_none()
+                && depth >= 7
+                && ply > 0
+                && ply < (self.root_depth * 2).min(MAX_PLY - 4)
+                && !in_check
+            {
+                if let Some(hit) = tt_hit {
+                    if (hit.depth as i32) + 3 >= depth
+                        && matches!(hit.bound, Bound::Lower | Bound::Exact)
+                        && hit.score.abs() < MATE_THRESHOLD
+                    {
+                        let s_beta = (hit.score - 2 * depth).max(-MATE_THRESHOLD + 1);
+                        let s_depth = (depth - 1) / 2;
+                        pos.unmake_move(mv, undo);
+                        self.excluded_move[ply] = mv;
+                        let s_score =
+                            self.alphabeta(pos, s_depth, s_beta - 1, s_beta, ply, true, false);
+                        self.excluded_move[ply] = Move::NONE;
+                        if self.aborted {
+                            return 0;
+                        }
+                        undo = pos.make_move(mv);
+                        if s_score < s_beta {
+                            extension = 1;
+                        }
+                    }
+                }
+            }
+
             legal_count += 1;
             self.prev_moves[ply] = Some((moved_piece.index(), mv.to_sq().index()));
-            let gives_check = pos.is_in_check(pos.side);
+            let new_depth = depth - 1 + extension;
 
             let score = if legal_count == 1 {
-                -self.alphabeta(pos, depth - 1, -beta, -alpha, ply + 1, false, pv_node)
+                -self.alphabeta(pos, new_depth, -beta, -alpha, ply + 1, false, pv_node)
             } else {
                 let mut reduction = 0;
-                if depth >= 3 && legal_count > 3 && !in_check && !is_cap && !gives_check {
+                if depth >= 3 && legal_count > 2 && !in_check && !is_cap && !gives_check {
                     reduction = LMR_TABLE[depth.min(63) as usize][legal_count.min(63)];
                     if pv_node {
-                        reduction = (reduction - 1).max(0);
+                        reduction -= 1;
+                    }
+                    if !improving {
+                        reduction += 1;
                     }
                     if scores[i] >= 700_000 {
-                        reduction = (reduction - 1).max(0);
+                        reduction -= 1;
                     }
-                    reduction = reduction.min(depth - 2);
+                    let hist = self.heuristics.history[moved_piece.index()][mv.to_sq().index()];
+                    reduction -= (hist / 12_000).clamp(-2, 2);
+                    reduction = reduction.clamp(0, (new_depth - 1).max(0));
                 }
 
                 let mut s = -self.alphabeta(
                     pos,
-                    depth - 1 - reduction,
+                    new_depth - reduction,
                     -alpha - 1,
                     -alpha,
                     ply + 1,
@@ -699,10 +1274,10 @@ impl<'a> SearchWorker<'a> {
                     false,
                 );
                 if !self.aborted && reduction > 0 && s > alpha {
-                    s = -self.alphabeta(pos, depth - 1, -alpha - 1, -alpha, ply + 1, false, false);
+                    s = -self.alphabeta(pos, new_depth, -alpha - 1, -alpha, ply + 1, false, false);
                 }
                 if !self.aborted && s > alpha && s < beta {
-                    s = -self.alphabeta(pos, depth - 1, -beta, -alpha, ply + 1, false, pv_node);
+                    s = -self.alphabeta(pos, new_depth, -beta, -alpha, ply + 1, false, pv_node);
                 }
                 s
             };
@@ -712,7 +1287,12 @@ impl<'a> SearchWorker<'a> {
                 return 0;
             }
 
-            if !is_cap && quiet_len < MAX_MOVES {
+            if let Some(vk) = victim_kind {
+                if cap_len < MAX_MOVES {
+                    caps_tried[cap_len] = (moved_piece.index(), mv.to_sq().index(), vk.index());
+                    cap_len += 1;
+                }
+            } else if quiet_len < MAX_MOVES {
                 quiet_tried[quiet_len] = mv;
                 quiet_pieces[quiet_len] = moved_piece.index();
                 quiet_len += 1;
@@ -727,9 +1307,21 @@ impl<'a> SearchWorker<'a> {
                         self.pv.update(ply, mv);
                     }
                     if score >= beta {
-                        if !is_cap {
+                        let bonus = depth * depth;
+                        if let Some(vk) = victim_kind {
+                            self.heuristics.update_capture_history(
+                                moved_piece.index(),
+                                mv.to_sq().index(),
+                                vk.index(),
+                                bonus,
+                            );
+                            for &(cp, cto, cvk) in caps_tried.iter().take(cap_len.saturating_sub(1))
+                            {
+                                self.heuristics
+                                    .update_capture_history(cp, cto, cvk, -bonus / 2);
+                            }
+                        } else {
                             self.heuristics.record_killer(ply, mv);
-                            let bonus = depth * depth;
                             self.heuristics.update_history(
                                 moved_piece.index(),
                                 mv.to_sq().index(),
@@ -754,48 +1346,102 @@ impl<'a> SearchWorker<'a> {
 
         // Xiangqi: 0 legal moves (both checkmate and stalemate) is a loss!
         if legal_count == 0 {
+            if !singular_excluded.is_none() {
+                return alpha;
+            }
             return -MATE_SCORE + ply as i32;
         }
 
-        let bound = if best_score >= beta {
-            Bound::Lower
-        } else if best_score > orig_alpha {
-            Bound::Exact
-        } else {
-            Bound::Upper
-        };
-        self.tt.store(
-            pos.hash,
-            best_move,
-            best_score,
-            static_eval,
-            depth as u8,
-            bound,
-            ply,
-        );
+        if singular_excluded.is_none() {
+            let bound = if best_score >= beta {
+                Bound::Lower
+            } else if best_score > orig_alpha {
+                Bound::Exact
+            } else {
+                Bound::Upper
+            };
+            self.tt.store(
+                pos.hash,
+                best_move,
+                best_score,
+                static_eval,
+                depth as u8,
+                bound,
+                ply,
+            );
+        }
         best_score
     }
 
-    fn qsearch(&mut self, pos: &mut Position, mut alpha: i32, beta: i32, ply: usize) -> i32 {
-        if self.allow_abort && self.tm.should_stop_hard(self.nodes, self.stop_flag) {
+    fn qsearch(
+        &mut self,
+        pos: &mut Position,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        pv_node: bool,
+    ) -> i32 {
+        if self.should_abort() {
             self.aborted = true;
             return 0;
         }
 
         if ply >= MAX_PLY - 1 {
-            return self.evaluator.evaluate(pos);
+            return self.evaluate_pos(pos);
         }
 
-        self.nodes += 1;
+        if ply > 0 {
+            match pos.repetition_status(ply) {
+                RepetitionKind::None => {}
+                RepetitionKind::Draw => return self.draw_score(ply),
+                RepetitionKind::PerpetualCheckBy(c) | RepetitionKind::PerpetualChaseBy(c) => {
+                    return if c == pos.side {
+                        -PERPETUAL_PENALTY
+                    } else {
+                        PERPETUAL_PENALTY
+                    };
+                }
+            }
+            if pos.halfmove_clock >= 120 {
+                return self.draw_score(ply);
+            }
+        }
+
+        self.bump_node();
         if (ply as u32) > self.seldepth {
             self.seldepth = ply as u32;
         }
 
-        let in_check = pos.is_in_check(pos.side);
-        let stand_pat = if in_check {
-            -INF_SCORE
+        let orig_alpha = alpha;
+        let tt_hit = self.tt.probe(pos.hash, ply);
+        let tt_move = tt_hit.map(|h| h.mv).unwrap_or(Move::NONE);
+        if !pv_node {
+            if let Some(hit) = tt_hit {
+                match hit.bound {
+                    Bound::Exact => return hit.score,
+                    Bound::Lower if hit.score >= beta => return hit.score,
+                    Bound::Upper if hit.score <= alpha => return hit.score,
+                    _ => {}
+                }
+            }
+        }
+
+        let in_check = if ply > 0 {
+            pos.in_check_current()
         } else {
-            let eval = self.evaluator.evaluate(pos);
+            pos.is_in_check(pos.side)
+        };
+        let stand_pat = if in_check {
+            EVAL_NONE_I32
+        } else {
+            let tt_eval = tt_hit
+                .map(|h| h.static_eval as i32)
+                .unwrap_or(EVAL_NONE_I32);
+            let eval = if tt_eval != EVAL_NONE_I32 {
+                tt_eval
+            } else {
+                self.evaluate_pos(pos)
+            };
             if eval >= beta {
                 return eval;
             }
@@ -807,16 +1453,12 @@ impl<'a> SearchWorker<'a> {
 
         let mut moves = MoveList::new();
         generate_pseudo_legal(pos, &mut moves, !in_check);
-        let tt_move = self
-            .tt
-            .probe(pos.hash, ply)
-            .map(|p| p.mv)
-            .unwrap_or(Move::NONE);
         let mut scores = [0i32; MAX_MOVES];
-        score_captures(pos, &moves, &mut scores, tt_move);
+        score_captures(pos, &moves, &mut scores, tt_move, self.heuristics);
 
         let us = pos.side;
-        let mut best_score = stand_pat;
+        let mut best_score = if in_check { -INF_SCORE } else { stand_pat };
+        let mut best_move = Move::NONE;
         let mut legal_count = 0usize;
 
         for i in 0..moves.len {
@@ -829,17 +1471,20 @@ impl<'a> SearchWorker<'a> {
                     if stand_pat + delta < alpha {
                         continue;
                     }
+                    if !see_ge(pos, mv, 0) {
+                        continue;
+                    }
                 }
             }
 
             let undo = pos.make_move(mv);
-            if pos.kings_facing() || pos.is_in_check(us) {
+            if pos.is_in_check(us) {
                 pos.unmake_move(mv, undo);
                 continue;
             }
             legal_count += 1;
 
-            let score = -self.qsearch(pos, -beta, -alpha, ply + 1);
+            let score = -self.qsearch(pos, -beta, -alpha, ply + 1, pv_node);
             pos.unmake_move(mv, undo);
 
             if self.aborted {
@@ -847,9 +1492,12 @@ impl<'a> SearchWorker<'a> {
             }
             if score > best_score {
                 best_score = score;
+                best_move = mv;
                 if score > alpha {
                     alpha = score;
                     if score >= beta {
+                        self.tt
+                            .store(pos.hash, best_move, score, stand_pat, 0, Bound::Lower, ply);
                         return score;
                     }
                 }
@@ -859,6 +1507,13 @@ impl<'a> SearchWorker<'a> {
         if in_check && legal_count == 0 {
             return -MATE_SCORE + ply as i32;
         }
+        let bound = if best_score > orig_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        self.tt
+            .store(pos.hash, best_move, best_score, stand_pat, 0, bound, ply);
         best_score
     }
 }

@@ -1,22 +1,27 @@
 //! Search time and node budget manager.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::types::Color;
+use crate::types::{Color, Move};
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchLimits {
     pub depth: Option<u32>,
+    pub mate: Option<u32>,
     pub movetime_ms: Option<u64>,
     pub nodes: Option<u64>,
     pub infinite: bool,
+    pub ponder: bool,
     pub wtime_ms: Option<u64>,
     pub btime_ms: Option<u64>,
     pub winc_ms: Option<u64>,
     pub binc_ms: Option<u64>,
     pub movestogo: Option<u32>,
     pub move_overhead_ms: u64,
+    pub searchmoves: Vec<Move>,
+    pub banmoves: Vec<Move>,
 }
 
 pub struct TimeManager {
@@ -25,11 +30,25 @@ pub struct TimeManager {
     hard_ms: Option<u64>,
     max_depth: u32,
     node_limit: Option<u64>,
+    ponder_flag: Option<Arc<AtomicBool>>,
 }
 
 impl TimeManager {
     pub fn new(limits: &SearchLimits, side: Color, max_default_depth: u32) -> Self {
-        let max_depth = limits.depth.unwrap_or(max_default_depth).clamp(1, 64);
+        Self::new_with_ponder(limits, side, max_default_depth, None)
+    }
+
+    pub fn new_with_ponder(
+        limits: &SearchLimits,
+        side: Color,
+        max_default_depth: u32,
+        ponder_flag: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let max_depth = match (limits.depth, limits.mate) {
+            (Some(d), _) => d.clamp(1, 64),
+            (None, Some(m)) => (m.saturating_mul(2).saturating_add(1)).clamp(1, 64),
+            (None, None) => max_default_depth.clamp(1, 64),
+        };
         let overhead = limits.move_overhead_ms.min(2000);
 
         let (soft_ms, hard_ms) = if limits.infinite {
@@ -64,7 +83,15 @@ impl TimeManager {
             hard_ms,
             max_depth,
             node_limit: limits.nodes,
+            ponder_flag,
         }
+    }
+
+    #[inline]
+    pub fn is_pondering(&self) -> bool {
+        self.ponder_flag
+            .as_ref()
+            .is_some_and(|p| p.load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -83,16 +110,21 @@ impl TimeManager {
     }
 
     #[inline]
-    pub fn should_stop_hard(&self, nodes: u64, stop_flag: &AtomicBool) -> bool {
+    pub fn should_stop_hard(
+        &self,
+        local_nodes: u64,
+        total_nodes: u64,
+        stop_flag: &AtomicBool,
+    ) -> bool {
         if stop_flag.load(Ordering::Relaxed) {
             return true;
         }
         if let Some(limit) = self.node_limit {
-            if nodes >= limit {
+            if total_nodes >= limit {
                 return true;
             }
         }
-        if (nodes & 2047) == 0 {
+        if (local_nodes & 1023) == 0 && !self.is_pondering() {
             if let Some(hard) = self.hard_ms {
                 if self.elapsed_ms() >= hard {
                     return true;
@@ -104,6 +136,17 @@ impl TimeManager {
 
     #[inline]
     pub fn should_stop_soft(&self, next_depth: u32, nodes: u64, stop_flag: &AtomicBool) -> bool {
+        self.should_stop_soft_scaled(next_depth, nodes, stop_flag, 100)
+    }
+
+    #[inline]
+    pub fn should_stop_soft_scaled(
+        &self,
+        next_depth: u32,
+        nodes: u64,
+        stop_flag: &AtomicBool,
+        scale_pct: u64,
+    ) -> bool {
         if stop_flag.load(Ordering::Relaxed) {
             return true;
         }
@@ -115,9 +158,17 @@ impl TimeManager {
                 return true;
             }
         }
-        if let Some(soft) = self.soft_ms {
-            if self.elapsed_ms() >= soft {
-                return true;
+        if !self.is_pondering() {
+            if let Some(soft) = self.soft_ms {
+                let eff_soft = match self.hard_ms {
+                    Some(hard) if soft < hard => {
+                        ((soft * scale_pct.clamp(50, 180)) / 100).min(hard)
+                    }
+                    _ => soft,
+                };
+                if self.elapsed_ms() >= eff_soft {
+                    return true;
+                }
             }
         }
         false

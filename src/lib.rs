@@ -2,15 +2,24 @@
 
 pub mod attacks;
 pub mod bitboard;
+pub mod book;
+pub mod endgame;
 pub mod eval;
+pub mod ffi;
+pub mod matchplay;
 pub mod movegen;
+pub mod notation;
 pub mod position;
 pub mod search;
 pub mod tt;
+pub mod tuning;
 pub mod types;
 pub mod uci;
 pub mod zobrist;
 
+pub use book::{OpeningBook, DEFAULT_BOOK};
+pub use eval::{NnueAccumulator, NnueWeights, DEFAULT_NNUE};
+pub use notation::{move_to_chinese, parse_chinese_move};
 pub use position::{Position, START_FEN};
 pub use search::{SearchConfig, SearchEngine, SearchLimits, SearchLine, SearchOutcome};
 pub use types::{Color, Move, Piece, PieceKind, Square};
@@ -22,6 +31,11 @@ use std::time::Instant;
 
 /// Runs a deterministic multi-position benchmark for speed & node regression checks.
 pub fn run_bench(depth: u32) -> (u64, u128) {
+    run_bench_threads(depth, 1)
+}
+
+/// Runs the multi-position benchmark with the specified Lazy SMP thread count.
+pub fn run_bench_threads(depth: u32, threads: usize) -> (u64, u128) {
     const BENCH_FENS: [&str; 4] = [
         START_FEN,
         "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 b - - 1 2",
@@ -31,6 +45,7 @@ pub fn run_bench(depth: u32) -> (u64, u128) {
 
     let mut engine = SearchEngine::new(SearchConfig {
         hash_mb: 16,
+        threads: threads.clamp(1, 64),
         ..SearchConfig::default()
     });
     let limits = SearchLimits {

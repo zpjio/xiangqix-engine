@@ -1,0 +1,346 @@
+//! Built-in multi-threaded paired-opening UCI match runner & SPRT Elo evaluator.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+
+use crate::movegen::{generate_legal, MoveList};
+use crate::position::{Position, RepetitionKind};
+use crate::tuning::generate_opening_position;
+use crate::types::{Color, Move, MATE_THRESHOLD};
+
+#[derive(Clone, Copy, Debug)]
+pub enum MatchLimit {
+    MovetimeMs(u64),
+    Nodes(u64),
+}
+
+struct UciSubprocess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl UciSubprocess {
+    fn spawn(path: &str, threads: usize) -> Self {
+        let mut child = Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn UCI binary '{path}': {e}"));
+        let stdin = child.stdin.take().expect("uci stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("uci stdout"));
+        let mut proc = Self {
+            child,
+            stdin,
+            stdout,
+        };
+        proc.send("uci");
+        proc.wait_for("uciok");
+        proc.send("setoption name Hash value 32");
+        proc.send(&format!(
+            "setoption name Threads value {}",
+            threads.clamp(1, 16)
+        ));
+        proc.send("isready");
+        proc.wait_for("readyok");
+        proc
+    }
+
+    fn send(&mut self, cmd: &str) -> bool {
+        writeln!(self.stdin, "{cmd}").is_ok() && self.stdin.flush().is_ok()
+    }
+
+    fn wait_for(&mut self, token: &str) -> bool {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = self.stdout.read_line(&mut line) else {
+                return false;
+            };
+            if n == 0 {
+                return false;
+            }
+            if line.trim() == token {
+                return true;
+            }
+        }
+    }
+
+    fn new_game(&mut self) {
+        if self.send("ucinewgame") && self.send("isready") {
+            let _ = self.wait_for("readyok");
+        }
+    }
+
+    fn search(
+        &mut self,
+        opening_fen: &str,
+        moves: &[String],
+        limit: MatchLimit,
+    ) -> (String, Option<i32>) {
+        let pos_ok = if moves.is_empty() {
+            self.send(&format!("position fen {opening_fen}"))
+        } else {
+            self.send(&format!(
+                "position fen {opening_fen} moves {}",
+                moves.join(" ")
+            ))
+        };
+        if !pos_ok {
+            return ("(none)".to_string(), None);
+        }
+        let go_cmd = match limit {
+            MatchLimit::MovetimeMs(ms) => format!("go movetime {ms}"),
+            MatchLimit::Nodes(n) => format!("go nodes {n}"),
+        };
+        if !self.send(&go_cmd) {
+            return ("(none)".to_string(), None);
+        }
+
+        let mut line = String::new();
+        let mut last_cp: Option<i32> = None;
+        loop {
+            line.clear();
+            let Ok(n) = self.stdout.read_line(&mut line) else {
+                return ("(none)".to_string(), last_cp);
+            };
+            if n == 0 {
+                return ("(none)".to_string(), last_cp);
+            }
+            let t = line.trim();
+            if t.starts_with("info ") {
+                let toks: Vec<&str> = t.split_whitespace().collect();
+                for w in toks.windows(3) {
+                    if w[0] == "score" {
+                        if w[1] == "cp" {
+                            if let Ok(cp) = w[2].parse::<i32>() {
+                                last_cp = Some(cp);
+                            }
+                        } else if w[1] == "mate" {
+                            if let Ok(m) = w[2].parse::<i32>() {
+                                last_cp = Some(if m >= 0 { 29_900 } else { -29_900 });
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("bestmove ") {
+                let bm = rest.split_whitespace().next().unwrap_or("(none)");
+                return (bm.to_string(), last_cp);
+            }
+        }
+    }
+}
+
+impl Drop for UciSubprocess {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.stdin.flush();
+        let _ = self.child.wait();
+    }
+}
+
+/// Returns score for Red (`1.0`, `0.5`, or `0.0`).
+fn play_single_game(
+    red: &mut UciSubprocess,
+    black: &mut UciSubprocess,
+    opening: &Position,
+    limit: MatchLimit,
+) -> f64 {
+    red.new_game();
+    black.new_game();
+
+    let opening_fen = opening.to_fen();
+    let mut moves_uci: Vec<String> = Vec::with_capacity(260);
+    let mut pos = opening.clone();
+    let mut list = MoveList::new();
+    let mut high_streak = 0u32;
+    let mut last_sign = 0i8;
+
+    for _ in 0..260 {
+        generate_legal(&mut pos, &mut list);
+        if list.len == 0 {
+            return if pos.side == Color::Red { 0.0 } else { 1.0 };
+        }
+        match pos.game_repetition_status() {
+            RepetitionKind::None => {}
+            RepetitionKind::Draw => return 0.5,
+            RepetitionKind::PerpetualCheckBy(c) | RepetitionKind::PerpetualChaseBy(c) => {
+                return if c == Color::Red { 0.0 } else { 1.0 };
+            }
+        }
+        if pos.halfmove_clock >= 120 {
+            return 0.5;
+        }
+
+        let (bm_str, score_opt) = if pos.side == Color::Red {
+            red.search(&opening_fen, &moves_uci, limit)
+        } else {
+            black.search(&opening_fen, &moves_uci, limit)
+        };
+
+        let picked = Move::from_uci(&bm_str).and_then(|parsed| {
+            list.as_slice()
+                .iter()
+                .copied()
+                .find(|mv| mv.same_coords(parsed))
+        });
+        let Some(mv) = picked else {
+            // Illegal/missing bestmove forfeits the game.
+            return if pos.side == Color::Red { 0.0 } else { 1.0 };
+        };
+
+        if let Some(cp) = score_opt {
+            let red_cp = if pos.side == Color::Red { cp } else { -cp };
+            if red_cp.abs() >= 900 && red_cp.abs() < MATE_THRESHOLD {
+                let s = if red_cp > 0 { 1i8 } else { -1i8 };
+                if s == last_sign {
+                    high_streak += 1;
+                } else {
+                    last_sign = s;
+                    high_streak = 1;
+                }
+                if high_streak >= 6 {
+                    return if s > 0 { 1.0 } else { 0.0 };
+                }
+            } else {
+                high_streak = 0;
+                last_sign = 0;
+            }
+        }
+
+        pos.make_move(mv);
+        moves_uci.push(mv.to_uci());
+    }
+
+    0.5
+}
+
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-ax * ax).exp();
+    sign * y
+}
+
+pub fn run_sprt(
+    engine1: &str,
+    engine2: &str,
+    games: usize,
+    limit: MatchLimit,
+    threads: usize,
+    concurrency: usize,
+) {
+    let pairs = (games / 2).max(1);
+    let workers = concurrency.clamp(1, 16).min(pairs);
+    let next_pair = AtomicUsize::new(0);
+
+    // Pentanomial buckets for engine1 score per pair: [0.0, 0.5, 1.0, 1.5, 2.0]
+    let penta = Mutex::new([0usize; 5]);
+    let w1 = AtomicUsize::new(0);
+    let d_all = AtomicUsize::new(0);
+    let l1 = AtomicUsize::new(0);
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut p1 = UciSubprocess::spawn(engine1, threads);
+                let mut p2 = UciSubprocess::spawn(engine2, threads);
+
+                loop {
+                    let pair_idx = next_pair.fetch_add(1, Ordering::Relaxed);
+                    if pair_idx >= pairs {
+                        break;
+                    }
+                    let opening = generate_opening_position(900_001 + pair_idx as u64 * 17, 4);
+
+                    // Game A: engine1 = Red, engine2 = Black
+                    let red_score_a = play_single_game(&mut p1, &mut p2, &opening, limit);
+                    let e1_a = red_score_a;
+
+                    // Game B: engine2 = Red, engine1 = Black
+                    let red_score_b = play_single_game(&mut p2, &mut p1, &opening, limit);
+                    let e1_b = 1.0 - red_score_b;
+
+                    for s in [e1_a, e1_b] {
+                        if (s - 1.0).abs() < 1e-6 {
+                            w1.fetch_add(1, Ordering::Relaxed);
+                        } else if s.abs() < 1e-6 {
+                            l1.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            d_all.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    let bucket = ((e1_a + e1_b) * 2.0).round() as usize;
+                    if let Ok(mut guard) = penta.lock() {
+                        guard[bucket.min(4)] += 1;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    let wins = w1.load(Ordering::Relaxed);
+    let draws = d_all.load(Ordering::Relaxed);
+    let losses = l1.load(Ordering::Relaxed);
+    let total_games = (wins + draws + losses).max(1) as f64;
+    let pt = *penta.lock().unwrap();
+    let total_pairs = pt.iter().sum::<usize>().max(1) as f64;
+
+    let pair_scores = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let mu: f64 = pt
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c as f64 / total_pairs) * pair_scores[i])
+        .sum();
+    let var: f64 = pt
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let d = pair_scores[i] - mu;
+            (c as f64 / total_pairs) * d * d
+        })
+        .sum();
+    let sigma = (var / total_pairs).sqrt().max(1e-6);
+
+    let clamped_mu = mu.clamp(0.01, 0.99);
+    let elo = -400.0 * ((1.0 / clamped_mu) - 1.0).log10();
+    let lo_mu = (mu - 1.96 * sigma).clamp(0.005, 0.995);
+    let hi_mu = (mu + 1.96 * sigma).clamp(0.005, 0.995);
+    let elo_err =
+        0.5 * ((-400.0 * ((1.0 / hi_mu) - 1.0).log10()) - (-400.0 * ((1.0 / lo_mu) - 1.0).log10()));
+    let los = 0.5 * (1.0 + erf_approx((mu - 0.5) / (sigma * std::f64::consts::SQRT_2))) * 100.0;
+
+    // Trivial SPRT LLR under pentanomial normal approximation (H0: 0 Elo, H1: +20 Elo)
+    let elo_to_s = |e: f64| 1.0 / (1.0 + 10.0f64.powf(-e / 400.0));
+    let s0 = elo_to_s(0.0);
+    let s1 = elo_to_s(20.0);
+    let llr = (mu - 0.5 * (s0 + s1)) * (s1 - s0) / (var / total_pairs).max(1e-6);
+
+    println!(
+        "Score of {} vs {}: {} - {} - {} [{:.3}] {}",
+        engine1,
+        engine2,
+        wins,
+        losses,
+        draws,
+        (wins as f64 + 0.5 * draws as f64) / total_games,
+        wins + draws + losses
+    );
+    println!("Pentanomial pairs [LL, LD, WL/DD, WD, WW]: {:?}", pt);
+    println!("Elo difference: {elo:+.1} +/- {elo_err:.1}, LOS: {los:.1} %");
+    println!("SPRT (H0=0, H1=+20 Elo): LLR = {llr:+.2} [-2.94, 2.94]");
+}

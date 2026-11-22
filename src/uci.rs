@@ -1,14 +1,16 @@
-//! Asynchronous UCI protocol loop with non-blocking `stop` / `isready` / `quit`.
+//! Asynchronous UCI protocol loop with non-blocking `stop` / `ponderhit` / `isready` / `quit`.
 
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use crate::eval::HceEvaluator;
 use crate::movegen::perft;
 use crate::position::Position;
 use crate::run_bench;
 use crate::search::{SearchConfig, SearchEngine, SearchLimits};
+use crate::types::{Color, Move};
 
 pub const ENGINE_NAME: &str = "XiangqiX Engine";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,12 +22,20 @@ enum WorkerCmd {
         pos: Box<Position>,
         limits: SearchLimits,
         stop_flag: Arc<AtomicBool>,
+        ponder_flag: Option<Arc<AtomicBool>>,
     },
     SetHash(usize),
     SetThreads(usize),
     SetMultiPv(u32),
     SetSkillLevel(u8),
     SetMoveOverhead(u64),
+    SetUseNnue(bool),
+    SetEvalFile(String),
+    SetOwnBook(bool),
+    SetBookFile(String),
+    SetBookVariety(u8),
+    SetContempt(i32),
+    SetShowWdl(bool),
     ClearHash,
     Sync(mpsc::Sender<()>),
     Quit,
@@ -47,10 +57,10 @@ pub fn run_stdio() {
 pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer: W) {
     let out = Arc::new(Mutex::new(writer));
     let (tx, rx) = mpsc::channel::<WorkerCmd>();
-    let searching = Arc::new(AtomicBool::new(false));
+    let pending_searches = Arc::new(AtomicUsize::new(0));
 
     let worker_out = Arc::clone(&out);
-    let worker_searching = Arc::clone(&searching);
+    let worker_pending = Arc::clone(&pending_searches);
     let worker = thread::spawn(move || {
         let mut engine = SearchEngine::new(SearchConfig::default());
         while let Ok(cmd) = rx.recv() {
@@ -59,36 +69,43 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                     pos,
                     limits,
                     stop_flag,
+                    ponder_flag,
                 } => {
-                    worker_searching.store(true, Ordering::SeqCst);
                     let line_out = Arc::clone(&worker_out);
-                    let outcome = engine.search(&pos, &limits, &stop_flag, |line| {
-                        let score_str = if let Some(m) = line.mate_in {
-                            format!("mate {m}")
-                        } else {
-                            format!("cp {}", line.score_cp)
-                        };
-                        let pv_str = line
-                            .pv
-                            .iter()
-                            .map(|m| m.to_uci())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let msg = format!(
-                            "info depth {} seldepth {} multipv {} score {} nodes {} nps {} hashfull {} time {} pv {}",
-                            line.depth,
-                            line.seldepth,
-                            line.multipv,
-                            score_str,
-                            line.nodes,
-                            line.nps,
-                            line.hashfull,
-                            line.time_ms,
-                            pv_str
-                        );
-                        send_line(&line_out, &msg);
-                    });
-                    worker_searching.store(false, Ordering::SeqCst);
+                    let show_wdl = engine.config.show_wdl;
+                    let outcome =
+                        engine.search_with_ponder(&pos, &limits, &stop_flag, ponder_flag, |line| {
+                            let score_str = if let Some(m) = line.mate_in {
+                                format!("mate {m}")
+                            } else {
+                                format!("cp {}", line.score_cp)
+                            };
+                            let wdl_str = if show_wdl {
+                                format!(" wdl {} {} {}", line.wdl.0, line.wdl.1, line.wdl.2)
+                            } else {
+                                String::new()
+                            };
+                            let pv_str = line
+                                .pv
+                                .iter()
+                                .map(|m| m.to_uci())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let msg = format!(
+                                "info depth {} seldepth {} multipv {} score {}{} nodes {} nps {} hashfull {} time {} pv {}",
+                                line.depth,
+                                line.seldepth,
+                                line.multipv,
+                                score_str,
+                                wdl_str,
+                                line.nodes,
+                                line.nps,
+                                line.hashfull,
+                                line.time_ms,
+                                pv_str
+                            );
+                            send_line(&line_out, &msg);
+                        });
 
                     let bm = outcome.bestmove.to_uci();
                     let best_line = if let Some(ponder) = outcome.ponder {
@@ -97,6 +114,7 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                         format!("bestmove {bm}")
                     };
                     send_line(&worker_out, &best_line);
+                    worker_pending.fetch_sub(1, Ordering::SeqCst);
                 }
                 WorkerCmd::SetHash(mb) => engine.set_hash_mb(mb),
                 WorkerCmd::SetThreads(t) => engine.config.threads = t.clamp(1, 64),
@@ -104,6 +122,31 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 WorkerCmd::SetSkillLevel(s) => engine.config.skill_level = s.min(20),
                 WorkerCmd::SetMoveOverhead(ms) => {
                     engine.config.move_overhead_ms = ms.min(2000);
+                }
+                WorkerCmd::SetUseNnue(flag) => {
+                    engine.config.use_nnue = flag;
+                }
+                WorkerCmd::SetEvalFile(path) => {
+                    if let Err(err) = engine.load_nnue_file(&path) {
+                        send_line(&worker_out, &format!("info string {err}"));
+                    }
+                }
+                WorkerCmd::SetOwnBook(flag) => {
+                    engine.config.own_book = flag;
+                }
+                WorkerCmd::SetBookFile(path) => {
+                    if let Err(err) = engine.load_book_file(&path) {
+                        send_line(&worker_out, &format!("info string {err}"));
+                    }
+                }
+                WorkerCmd::SetBookVariety(v) => {
+                    engine.config.book_variety = v.min(100);
+                }
+                WorkerCmd::SetContempt(c) => {
+                    engine.config.contempt = c.clamp(-100, 100);
+                }
+                WorkerCmd::SetShowWdl(flag) => {
+                    engine.config.show_wdl = flag;
                 }
                 WorkerCmd::ClearHash => engine.clear_hash(),
                 WorkerCmd::Sync(ack) => {
@@ -115,7 +158,9 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
     });
 
     let mut pos = Position::startpos();
+    let mut pending_banmoves: Vec<Move> = Vec::new();
     let mut active_stop: Option<Arc<AtomicBool>> = None;
+    let mut active_ponder: Option<Arc<AtomicBool>> = None;
     let mut line = String::new();
 
     loop {
@@ -134,7 +179,7 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
         };
 
         match cmd {
-            "uci" => {
+            "uci" | "ucci" => {
                 send_line(&out, &format!("id name {ENGINE_DISPLAY_NAME}"));
                 send_line(&out, &format!("id author {ENGINE_AUTHOR}"));
                 send_line(&out, "option name Hash type spin default 64 min 1 max 4096");
@@ -148,11 +193,33 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                     &out,
                     "option name Move Overhead type spin default 30 min 0 max 2000",
                 );
+                send_line(&out, "option name Ponder type check default false");
+                send_line(&out, "option name Use NNUE type check default true");
+                send_line(&out, "option name EvalFile type string default <internal>");
+                send_line(&out, "option name OwnBook type check default false");
+                send_line(&out, "option name BookFile type string default <internal>");
+                send_line(
+                    &out,
+                    "option name BookVariety type spin default 50 min 0 max 100",
+                );
+                send_line(
+                    &out,
+                    "option name Contempt type spin default 0 min -100 max 100",
+                );
+                send_line(&out, "option name UCI_ShowWDL type check default false");
                 send_line(&out, "option name Clear Hash type button");
-                send_line(&out, "uciok");
+                if cmd == "ucci" {
+                    send_line(&out, "ucciok");
+                } else {
+                    send_line(&out, "uciok");
+                }
             }
             "isready" => {
-                if searching.load(Ordering::SeqCst) {
+                // If an unstopped search is currently queued or running, reply immediately
+                // so `isready` never blocks during `go infinite` / `go ponder`.
+                // Otherwise (after `stop`, `ucinewgame`, `setoption`, or when idle),
+                // synchronize with the worker thread before emitting `readyok`.
+                if active_stop.is_some() && pending_searches.load(Ordering::SeqCst) > 0 {
                     send_line(&out, "readyok");
                 } else {
                     let (ack_tx, ack_rx) = mpsc::channel();
@@ -162,10 +229,12 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                     send_line(&out, "readyok");
                 }
             }
-            "ucinewgame" => {
-                if let Some(flag) = &active_stop {
+            "ucinewgame" | "uccinewgame" => {
+                if let Some(flag) = active_stop.take() {
                     flag.store(true, Ordering::SeqCst);
                 }
+                active_ponder = None;
+                pending_banmoves.clear();
                 pos = Position::startpos();
                 let _ = tx.send(WorkerCmd::ClearHash);
             }
@@ -173,30 +242,70 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 handle_setoption(trimmed, &tx);
             }
             "position" => {
+                pending_banmoves.clear();
                 if let Err(err) = apply_position(trimmed, &mut pos) {
                     send_line(&out, &format!("info string {err}"));
                 }
             }
+            "banmoves" => {
+                pending_banmoves.clear();
+                for tok in tokens {
+                    if let Some(mv) = Move::from_uci(tok) {
+                        pending_banmoves.push(mv);
+                    }
+                }
+            }
             "go" => {
-                if let Some(flag) = &active_stop {
+                if let Some(flag) = active_stop.take() {
                     flag.store(true, Ordering::SeqCst);
                 }
-                let limits = parse_go(trimmed);
+                let mut limits = parse_go(trimmed, pos.side);
+                for &bm in &pending_banmoves {
+                    if !limits.banmoves.iter().any(|m| m.same_coords(bm)) {
+                        limits.banmoves.push(bm);
+                    }
+                }
                 let stop_flag = Arc::new(AtomicBool::new(false));
+                let ponder_flag = if limits.ponder {
+                    let pf = Arc::new(AtomicBool::new(true));
+                    active_ponder = Some(Arc::clone(&pf));
+                    Some(pf)
+                } else {
+                    active_ponder = None;
+                    None
+                };
                 active_stop = Some(Arc::clone(&stop_flag));
-                let _ = tx.send(WorkerCmd::Search {
-                    pos: Box::new(pos.clone()),
-                    limits,
-                    stop_flag,
-                });
+                pending_searches.fetch_add(1, Ordering::SeqCst);
+                if tx
+                    .send(WorkerCmd::Search {
+                        pos: Box::new(pos.clone()),
+                        limits,
+                        stop_flag,
+                        ponder_flag,
+                    })
+                    .is_err()
+                {
+                    pending_searches.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            "ponderhit" => {
+                if let Some(pf) = active_ponder.take() {
+                    pf.store(false, Ordering::SeqCst);
+                }
             }
             "stop" => {
-                if let Some(flag) = &active_stop {
+                if let Some(pf) = active_ponder.take() {
+                    pf.store(false, Ordering::SeqCst);
+                }
+                if let Some(flag) = active_stop.take() {
                     flag.store(true, Ordering::SeqCst);
                 }
             }
             "quit" => {
-                if let Some(flag) = &active_stop {
+                if let Some(pf) = active_ponder.take() {
+                    pf.store(false, Ordering::SeqCst);
+                }
+                if let Some(flag) = active_stop.take() {
                     flag.store(true, Ordering::SeqCst);
                 }
                 let _ = tx.send(WorkerCmd::Quit);
@@ -204,6 +313,10 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
             }
             "d" => {
                 send_line(&out, &format!("info string fen {}", pos.to_fen()));
+            }
+            "eval" => {
+                let summary = HceEvaluator.explain(&pos);
+                send_line(&out, &format!("info string eval {summary}"));
             }
             "perft" => {
                 let d = tokens
@@ -231,7 +344,10 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
         }
     }
 
-    if let Some(flag) = &active_stop {
+    if let Some(pf) = active_ponder.take() {
+        pf.store(false, Ordering::SeqCst);
+    }
+    if let Some(flag) = active_stop.take() {
         flag.store(true, Ordering::SeqCst);
     }
     let _ = tx.send(WorkerCmd::Quit);
@@ -260,11 +376,18 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
         }
     }
 
-    let name = name_parts.join(" ").to_ascii_lowercase();
-    let value = value_parts.join(" ");
+    let (name, value) = if mode == 0 && tokens.len() >= 2 {
+        // UCCI shorthand syntax: `setoption <option_name> [value]`
+        (tokens[1].to_ascii_lowercase(), tokens[2..].join(" "))
+    } else {
+        (
+            name_parts.join(" ").to_ascii_lowercase(),
+            value_parts.join(" "),
+        )
+    };
 
     match name.as_str() {
-        "hash" => {
+        "hash" | "hashsize" => {
             if let Ok(mb) = value.parse::<usize>() {
                 let _ = tx.send(WorkerCmd::SetHash(mb));
             }
@@ -289,7 +412,38 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
                 let _ = tx.send(WorkerCmd::SetMoveOverhead(ms));
             }
         }
-        "clear hash" => {
+        "use nnue" | "usennue" => {
+            if let Ok(flag) = value.to_ascii_lowercase().parse::<bool>() {
+                let _ = tx.send(WorkerCmd::SetUseNnue(flag));
+            }
+        }
+        "evalfile" => {
+            let _ = tx.send(WorkerCmd::SetEvalFile(value));
+        }
+        "ownbook" | "usebook" => {
+            if let Ok(flag) = value.to_ascii_lowercase().parse::<bool>() {
+                let _ = tx.send(WorkerCmd::SetOwnBook(flag));
+            }
+        }
+        "bookfile" | "bookfiles" => {
+            let _ = tx.send(WorkerCmd::SetBookFile(value));
+        }
+        "bookvariety" | "book variety" => {
+            if let Ok(v) = value.parse::<u8>() {
+                let _ = tx.send(WorkerCmd::SetBookVariety(v));
+            }
+        }
+        "contempt" => {
+            if let Ok(c) = value.parse::<i32>() {
+                let _ = tx.send(WorkerCmd::SetContempt(c));
+            }
+        }
+        "uci_showwdl" => {
+            if let Ok(flag) = value.to_ascii_lowercase().parse::<bool>() {
+                let _ = tx.send(WorkerCmd::SetShowWdl(flag));
+            }
+        }
+        "clear hash" | "clearhash" => {
             let _ = tx.send(WorkerCmd::ClearHash);
         }
         _ => {}
@@ -330,7 +484,7 @@ fn apply_position(line: &str, pos: &mut Position) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_go(line: &str) -> SearchLimits {
+fn parse_go(line: &str, side: Color) -> SearchLimits {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let mut limits = SearchLimits::default();
     let mut has_constraint = false;
@@ -341,6 +495,13 @@ fn parse_go(line: &str) -> SearchLimits {
             "depth" => {
                 if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
                     limits.depth = Some(v);
+                    has_constraint = true;
+                    i += 1;
+                }
+            }
+            "mate" => {
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    limits.mate = Some(v);
                     has_constraint = true;
                     i += 1;
                 }
@@ -362,6 +523,48 @@ fn parse_go(line: &str) -> SearchLimits {
             "infinite" => {
                 limits.infinite = true;
                 has_constraint = true;
+            }
+            "ponder" => {
+                limits.ponder = true;
+                has_constraint = true;
+            }
+            "time" => {
+                // UCCI `go time <ms>` maps to the side-to-move's remaining clock
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    match side {
+                        Color::Red => limits.wtime_ms = Some(v),
+                        Color::Black => limits.btime_ms = Some(v),
+                    }
+                    has_constraint = true;
+                    i += 1;
+                }
+            }
+            "opptime" => {
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    match side.opposite() {
+                        Color::Red => limits.wtime_ms = Some(v),
+                        Color::Black => limits.btime_ms = Some(v),
+                    }
+                    i += 1;
+                }
+            }
+            "increment" => {
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    match side {
+                        Color::Red => limits.winc_ms = Some(v),
+                        Color::Black => limits.binc_ms = Some(v),
+                    }
+                    i += 1;
+                }
+            }
+            "oppincrement" => {
+                if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    match side.opposite() {
+                        Color::Red => limits.winc_ms = Some(v),
+                        Color::Black => limits.binc_ms = Some(v),
+                    }
+                    i += 1;
+                }
             }
             "wtime" => {
                 if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
@@ -393,6 +596,26 @@ fn parse_go(line: &str) -> SearchLimits {
                 if let Some(v) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
                     limits.movestogo = Some(v);
                     i += 1;
+                }
+            }
+            "searchmoves" => {
+                while let Some(&next_tok) = tokens.get(i + 1) {
+                    if let Some(mv) = Move::from_uci(next_tok) {
+                        limits.searchmoves.push(mv);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "banmoves" => {
+                while let Some(&next_tok) = tokens.get(i + 1) {
+                    if let Some(mv) = Move::from_uci(next_tok) {
+                        limits.banmoves.push(mv);
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
             _ => {}

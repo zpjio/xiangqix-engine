@@ -67,8 +67,9 @@ fn push_targets(from: Square, targets: Bitboard, opp: Bitboard, out: &mut MoveLi
 pub fn generate_pseudo_legal(pos: &Position, out: &mut MoveList, captures_only: bool) {
     out.clear();
     let us = pos.side;
-    let opp = pos.bb_colors[us.opposite().index()];
-    let not_us = !pos.bb_colors[us.index()];
+    let opp_king = pos.bb_pieces[Piece::new(us.opposite(), PieceKind::King).index()];
+    let opp = pos.bb_colors[us.opposite().index()] & !opp_king;
+    let not_us = !pos.bb_colors[us.index()] & !opp_king;
     let target_mask = if captures_only { opp } else { not_us };
 
     // King
@@ -133,7 +134,7 @@ pub fn generate_legal(pos: &mut Position, out: &mut MoveList) {
     let us = pos.side;
     for &mv in pseudo.as_slice() {
         let undo = pos.make_move(mv);
-        let legal = !pos.kings_facing() && !pos.is_in_check(us);
+        let legal = !pos.is_in_check(us);
         pos.unmake_move(mv, undo);
         if legal {
             out.push(mv);
@@ -152,7 +153,7 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
         let mut count = 0u64;
         for &mv in pseudo.as_slice() {
             let undo = pos.make_move(mv);
-            if !pos.kings_facing() && !pos.is_in_check(us) {
+            if !pos.is_in_check(us) {
                 count += 1;
             }
             pos.unmake_move(mv, undo);
@@ -162,7 +163,7 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
     let mut nodes = 0u64;
     for &mv in pseudo.as_slice() {
         let undo = pos.make_move(mv);
-        if !pos.kings_facing() && !pos.is_in_check(us) {
+        if !pos.is_in_check(us) {
             nodes += perft(pos, depth - 1);
         }
         pos.unmake_move(mv, undo);
