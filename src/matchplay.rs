@@ -24,7 +24,7 @@ struct UciSubprocess {
 }
 
 impl UciSubprocess {
-    fn spawn(path: &str, threads: usize) -> Self {
+    fn spawn(path: &str, threads: usize, eval_file: Option<&str>) -> Self {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -45,6 +45,10 @@ impl UciSubprocess {
             "setoption name Threads value {}",
             threads.clamp(1, 16)
         ));
+        if let Some(path) = eval_file {
+            proc.send("setoption name Use NNUE value true");
+            proc.send(&format!("setoption name EvalFile value {path}"));
+        }
         proc.send("isready");
         proc.wait_for("readyok");
         proc
@@ -238,6 +242,8 @@ pub fn run_sprt(
     limit: MatchLimit,
     threads: usize,
     concurrency: usize,
+    eval_file1: Option<&str>,
+    eval_file2: Option<&str>,
 ) {
     let pairs = (games / 2).max(1);
     let workers = concurrency.clamp(1, 16).min(pairs);
@@ -253,8 +259,8 @@ pub fn run_sprt(
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
-                let mut p1 = UciSubprocess::spawn(engine1, threads);
-                let mut p2 = UciSubprocess::spawn(engine2, threads);
+                let mut p1 = UciSubprocess::spawn(engine1, threads, eval_file1);
+                let mut p2 = UciSubprocess::spawn(engine2, threads, eval_file2);
 
                 loop {
                     let pair_idx = next_pair.fetch_add(1, Ordering::Relaxed);
@@ -330,10 +336,16 @@ pub fn run_sprt(
     let s1 = elo_to_s(20.0);
     let llr = (mu - 0.5 * (s0 + s1)) * (s1 - s0) / (var / total_pairs).max(1e-6);
 
+    let label = |engine: &str, eval: Option<&str>| -> String {
+        match eval {
+            Some(path) => format!("{engine}[{path}]"),
+            None => engine.to_string(),
+        }
+    };
     println!(
         "Score of {} vs {}: {} - {} - {} [{:.3}] {}",
-        engine1,
-        engine2,
+        label(engine1, eval_file1),
+        label(engine2, eval_file2),
         wins,
         losses,
         draws,

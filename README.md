@@ -45,3 +45,5 @@ cargo run --release -- tune-nnue --data dataset.epd --epochs 100 --out xiangqix.
 ## Architecture & Roadmap
 
 See [docs/architecture.md](docs/architecture.md).
+
+NNUE 自对弈 / Fairy（CC0）老师训练与古谱混入：[docs/nnue-training.md](docs/nnue-training.md)。

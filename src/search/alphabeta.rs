@@ -812,7 +812,7 @@ impl<'a> SearchWorker<'a> {
             if self.should_abort() {
                 break;
             }
-            if depth >= 3 && (depth as usize + tid).is_multiple_of(2) {
+            if depth >= 3 && (depth as usize + tid) % 2 == 0 {
                 continue;
             }
             self.root_depth = depth as usize;

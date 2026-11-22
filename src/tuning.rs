@@ -342,7 +342,7 @@ pub fn run_texel_tune(data_path: &str, epochs: usize) {
             1.0 - red_res
         };
         let feats = extract_features(&pos);
-        if idx.is_multiple_of(5) {
+        if idx % 5 == 0 {
             val.push((feats, stm_res));
         } else {
             train.push((feats, stm_res));

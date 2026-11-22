@@ -30,3 +30,5 @@
 - **M2 (Current · v0.2.0)**: Exact Xiangqi SEE (`see_ge` with Rook/Cannon x-rays & Knight-leg unblocking), Perpetual Chase (`长捉`) adjudication, Lazy SMP (`Threads` up to 64), modern pruning (`Improving`, Razoring, IIR, LMP, Futility, QSearch TT+SEE, Capture History, NMP verification), enriched Xiangqi HCE + self-play `datagen` & Texel `tune`, and built-in paired-opening UCI `sprt` harness (`+223.3 ± 91.6 Elo` vs M1).
 - **M3**: Clean-room self-trained NNUE (`768 -> N -> 1` or HalfKA) with AVX2 / NEON SIMD accumulator updates, packaged under `XiangqiX-Asset-1.0`.
 - **M4**: Large-scale self-play NNUE/HCE training + continuous SPRT Elo gating.
+
+Practical training steps for the current `1260 -> 32x2 -> 1` net (Fairy CC0 teacher → optional AI-filtered classical EPD mix → `tune-nnue` → SPRT): see [nnue-training.md](./nnue-training.md).
