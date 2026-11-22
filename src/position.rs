@@ -1,0 +1,516 @@
+//! Xiangqi board state with incremental Zobrist hashing, PST sums, and history tracking.
+
+use crate::attacks::{
+    advisor_attacks, cannon_capture_attacks, elephant_attacks, king_attacks, knight_attackers_to,
+    pawn_attackers_to, rook_attacks,
+};
+use crate::bitboard::{Bitboard, FILE_MASKS};
+use crate::eval::hce::{pst_eg, pst_mg, PIECE_PHASE};
+use crate::types::{Color, Move, Piece, PieceKind, Square, FILES, NUM_PIECES, NUM_SQUARES, RANKS};
+use crate::zobrist::{piece_key, side_key};
+
+pub const START_FEN: &str = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepetitionKind {
+    None,
+    Draw,
+    PerpetualCheckBy(Color),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryEntry {
+    pub hash: u64,
+    pub halfmove_clock: u16,
+    pub is_capture: bool,
+    pub gave_check: bool,
+    pub mover: Color,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UndoInfo {
+    pub captured: Option<Piece>,
+    pub halfmove_clock: u16,
+    pub fullmove_number: u16,
+    pub hash: u64,
+    pub mg_pst: [i32; 2],
+    pub eg_pst: [i32; 2],
+    pub phase: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Position {
+    pub bb_pieces: [Bitboard; NUM_PIECES],
+    pub bb_colors: [Bitboard; 2],
+    pub occ: Bitboard,
+    pub occ_file: Bitboard,
+    pub board: [Option<Piece>; NUM_SQUARES],
+    pub king_sq: [Square; 2],
+    pub side: Color,
+    pub halfmove_clock: u16,
+    pub fullmove_number: u16,
+    pub hash: u64,
+    pub mg_pst: [i32; 2],
+    pub eg_pst: [i32; 2],
+    pub phase: i32,
+    pub history: Vec<HistoryEntry>,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self::startpos()
+    }
+}
+
+impl Position {
+    pub fn empty() -> Self {
+        Self {
+            bb_pieces: [Bitboard::EMPTY; NUM_PIECES],
+            bb_colors: [Bitboard::EMPTY; 2],
+            occ: Bitboard::EMPTY,
+            occ_file: Bitboard::EMPTY,
+            board: [None; NUM_SQUARES],
+            king_sq: [
+                Square::from_index_unchecked(4),
+                Square::from_index_unchecked(85),
+            ],
+            side: Color::Red,
+            halfmove_clock: 0,
+            fullmove_number: 1,
+            hash: 0,
+            mg_pst: [0; 2],
+            eg_pst: [0; 2],
+            phase: 0,
+            history: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn startpos() -> Self {
+        Self::from_fen(START_FEN).expect("valid START_FEN")
+    }
+
+    #[inline]
+    pub fn piece_at(&self, sq: Square) -> Option<Piece> {
+        self.board[sq.index()]
+    }
+
+    #[inline]
+    fn put_piece(&mut self, sq: Square, piece: Piece) {
+        self.board[sq.index()] = Some(piece);
+        self.bb_pieces[piece.index()].set_bit(sq);
+        let c = piece.color().index();
+        self.bb_colors[c].set_bit(sq);
+        self.occ.set_bit(sq);
+        self.occ_file.0 |= 1u128 << sq.file_rot_index();
+        self.hash ^= piece_key(piece, sq);
+        self.mg_pst[c] += pst_mg(piece, sq);
+        self.eg_pst[c] += pst_eg(piece, sq);
+        self.phase += PIECE_PHASE[piece.kind().index()];
+        if piece.kind() == PieceKind::King {
+            self.king_sq[c] = sq;
+        }
+    }
+
+    #[inline]
+    fn remove_piece(&mut self, sq: Square) -> Piece {
+        let piece = self.board[sq.index()].expect("remove_piece on empty square");
+        self.board[sq.index()] = None;
+        self.bb_pieces[piece.index()].clear_bit(sq);
+        let c = piece.color().index();
+        self.bb_colors[c].clear_bit(sq);
+        self.occ.clear_bit(sq);
+        self.occ_file.0 &= !(1u128 << sq.file_rot_index());
+        self.hash ^= piece_key(piece, sq);
+        self.mg_pst[c] -= pst_mg(piece, sq);
+        self.eg_pst[c] -= pst_eg(piece, sq);
+        self.phase -= PIECE_PHASE[piece.kind().index()];
+        piece
+    }
+
+    #[inline]
+    fn move_piece_quiet(&mut self, from: Square, to: Square, piece: Piece) {
+        self.board[from.index()] = None;
+        self.board[to.index()] = Some(piece);
+
+        let from_bit = 1u128 << from.0;
+        let to_bit = 1u128 << to.0;
+        let delta = from_bit ^ to_bit;
+        self.bb_pieces[piece.index()].0 ^= delta;
+        let c = piece.color().index();
+        self.bb_colors[c].0 ^= delta;
+        self.occ.0 ^= delta;
+
+        let rot_delta = (1u128 << from.file_rot_index()) ^ (1u128 << to.file_rot_index());
+        self.occ_file.0 ^= rot_delta;
+
+        self.hash ^= piece_key(piece, from) ^ piece_key(piece, to);
+        self.mg_pst[c] += pst_mg(piece, to) - pst_mg(piece, from);
+        self.eg_pst[c] += pst_eg(piece, to) - pst_eg(piece, from);
+        if piece.kind() == PieceKind::King {
+            self.king_sq[c] = to;
+        }
+    }
+
+    pub fn from_fen(fen: &str) -> Result<Self, String> {
+        if fen.contains(['\r', '\n', '\0']) {
+            return Err("invalid fen: unexpected control character".into());
+        }
+        let mut parts = fen.split_whitespace();
+        let board_part = parts.next().ok_or_else(|| "missing board".to_string())?;
+        let stm_part = parts.next().unwrap_or("w");
+        let _castle = parts.next();
+        let _ep = parts.next();
+        let half = parts
+            .next()
+            .unwrap_or("0")
+            .parse::<u16>()
+            .map_err(|_| "bad halfmove".to_string())?;
+        let full = parts
+            .next()
+            .unwrap_or("1")
+            .parse::<u16>()
+            .map_err(|_| "bad fullmove".to_string())?;
+        if parts.next().is_some() {
+            return Err("invalid fen: trailing tokens".into());
+        }
+
+        let mut pos = Self::empty();
+        pos.halfmove_clock = half;
+        pos.fullmove_number = full.max(1);
+        pos.side = match stm_part {
+            "w" | "r" | "R" => Color::Red,
+            "b" | "B" => Color::Black,
+            _ => return Err(format!("bad side-to-move: {stm_part}")),
+        };
+        if pos.side == Color::Black {
+            pos.hash ^= side_key();
+        }
+
+        let ranks: Vec<&str> = board_part.split('/').collect();
+        if ranks.len() != RANKS as usize {
+            return Err(format!("expected 10 ranks, got {}", ranks.len()));
+        }
+
+        let mut red_kings = 0u8;
+        let mut black_kings = 0u8;
+        for (ri, rank_str) in ranks.iter().enumerate() {
+            let fen_rank = (RANKS - 1) - ri as u8;
+            let mut file = 0u8;
+            for ch in rank_str.chars() {
+                if let Some(d) = ch.to_digit(10) {
+                    file = file
+                        .checked_add(d as u8)
+                        .ok_or_else(|| "file overflow".to_string())?;
+                } else {
+                    let piece =
+                        Piece::from_fen_char(ch).ok_or_else(|| format!("bad piece {ch}"))?;
+                    let sq = Square::new(file, fen_rank).ok_or_else(|| "bad square".to_string())?;
+                    pos.put_piece(sq, piece);
+                    if piece.kind() == PieceKind::King {
+                        match piece.color() {
+                            Color::Red => red_kings += 1,
+                            Color::Black => black_kings += 1,
+                        }
+                    }
+                    file += 1;
+                }
+                if file > FILES {
+                    return Err("too many files".into());
+                }
+            }
+            if file != FILES {
+                return Err(format!("rank {fen_rank} width {file}"));
+            }
+        }
+        if red_kings != 1 || black_kings != 1 {
+            return Err("FEN must contain exactly one Red King and one Black King".into());
+        }
+        Ok(pos)
+    }
+
+    pub fn to_fen(&self) -> String {
+        let mut out = String::with_capacity(80);
+        for fen_row in 0..RANKS {
+            if fen_row > 0 {
+                out.push('/');
+            }
+            let rank = (RANKS - 1) - fen_row;
+            let mut empty = 0u8;
+            for file in 0..FILES {
+                let sq = Square::new(file, rank).unwrap();
+                match self.piece_at(sq) {
+                    None => empty += 1,
+                    Some(p) => {
+                        if empty > 0 {
+                            out.push(char::from_digit(empty as u32, 10).unwrap());
+                            empty = 0;
+                        }
+                        out.push(p.to_fen_char());
+                    }
+                }
+            }
+            if empty > 0 {
+                out.push(char::from_digit(empty as u32, 10).unwrap());
+            }
+        }
+        let stm = match self.side {
+            Color::Red => 'w',
+            Color::Black => 'b',
+        };
+        format!(
+            "{out} {stm} - - {} {}",
+            self.halfmove_clock, self.fullmove_number
+        )
+    }
+
+    /// True if Red King and Black King face each other on the same file with no pieces between.
+    #[inline]
+    pub fn kings_facing(&self) -> bool {
+        let rk = self.king_sq[Color::Red.index()];
+        let bk = self.king_sq[Color::Black.index()];
+        if rk.file() != bk.file() {
+            return false;
+        }
+        let f = rk.file() as usize;
+        let between_mask = FILE_MASKS[f].0 & !((1u128 << (rk.0 + 1)) - 1) & ((1u128 << bk.0) - 1);
+        (self.occ.0 & between_mask) == 0
+    }
+
+    /// True if `sq` is attacked by any piece of color `by` (including enemy King step/flying general).
+    #[inline]
+    pub fn is_square_attacked(&self, sq: Square, by: Color) -> bool {
+        let rooks = self.bb_pieces[Piece::new(by, PieceKind::Rook).index()];
+        let cannons = self.bb_pieces[Piece::new(by, PieceKind::Cannon).index()];
+        let knights = self.bb_pieces[Piece::new(by, PieceKind::Knight).index()];
+        let pawns = self.bb_pieces[Piece::new(by, PieceKind::Pawn).index()];
+        let king = self.bb_pieces[Piece::new(by, PieceKind::King).index()];
+
+        if (pawn_attackers_to(sq, by) & pawns).is_not_empty() {
+            return true;
+        }
+        if (knight_attackers_to(sq, self.occ) & knights).is_not_empty() {
+            return true;
+        }
+        let rook_rays = rook_attacks(sq, self.occ, self.occ_file);
+        if (rook_rays & (rooks | king)).is_not_empty() {
+            // Note: King attacks along rook ray only when on adjacent square or flying-general;
+            // checking exact king adjacency + flying general separately keeps non-king squares exact.
+            if (rook_rays & rooks).is_not_empty() {
+                return true;
+            }
+            if (king_attacks(sq) & king).is_not_empty() {
+                return true;
+            }
+        }
+        if (cannon_capture_attacks(sq, self.occ, self.occ_file) & cannons).is_not_empty() {
+            return true;
+        }
+        let advisors = self.bb_pieces[Piece::new(by, PieceKind::Advisor).index()];
+        if (advisor_attacks(sq) & advisors).is_not_empty() {
+            return true;
+        }
+        let elephants = self.bb_pieces[Piece::new(by, PieceKind::Elephant).index()];
+        (elephant_attacks(sq, self.occ) & elephants).is_not_empty()
+    }
+
+    /// True if `color`'s King is in check (or kings face each other).
+    #[inline]
+    pub fn is_in_check(&self, color: Color) -> bool {
+        let ksq = self.king_sq[color.index()];
+        let by = color.opposite();
+
+        let pawns = self.bb_pieces[Piece::new(by, PieceKind::Pawn).index()];
+        if (pawn_attackers_to(ksq, by) & pawns).is_not_empty() {
+            return true;
+        }
+        let knights = self.bb_pieces[Piece::new(by, PieceKind::Knight).index()];
+        if (knight_attackers_to(ksq, self.occ) & knights).is_not_empty() {
+            return true;
+        }
+        let rooks = self.bb_pieces[Piece::new(by, PieceKind::Rook).index()];
+        let opp_king = self.bb_pieces[Piece::new(by, PieceKind::King).index()];
+        let rook_rays = rook_attacks(ksq, self.occ, self.occ_file);
+        if (rook_rays & (rooks | opp_king)).is_not_empty() {
+            return true;
+        }
+        let cannons = self.bb_pieces[Piece::new(by, PieceKind::Cannon).index()];
+        (cannon_capture_attacks(ksq, self.occ, self.occ_file) & cannons).is_not_empty()
+    }
+
+    #[inline]
+    pub fn make_move(&mut self, mv: Move) -> UndoInfo {
+        let prev_hash = self.hash;
+        let undo = UndoInfo {
+            captured: self.piece_at(mv.to_sq()),
+            halfmove_clock: self.halfmove_clock,
+            fullmove_number: self.fullmove_number,
+            hash: prev_hash,
+            mg_pst: self.mg_pst,
+            eg_pst: self.eg_pst,
+            phase: self.phase,
+        };
+
+        let mover = self.side;
+        let from = mv.from_sq();
+        let to = mv.to_sq();
+        let moved = self.piece_at(from).expect("make_move missing source piece");
+
+        if let Some(_cap) = undo.captured {
+            self.remove_piece(to);
+            self.halfmove_clock = 0;
+        } else {
+            self.halfmove_clock = self.halfmove_clock.saturating_add(1);
+        }
+
+        self.move_piece_quiet(from, to, moved);
+
+        if mover == Color::Black {
+            self.fullmove_number = self.fullmove_number.saturating_add(1);
+        }
+        self.side = mover.opposite();
+        self.hash ^= side_key();
+
+        let gave_check = self.is_in_check(self.side);
+        self.history.push(HistoryEntry {
+            hash: prev_hash,
+            halfmove_clock: undo.halfmove_clock,
+            is_capture: undo.captured.is_some(),
+            gave_check,
+            mover,
+        });
+
+        undo
+    }
+
+    #[inline]
+    pub fn unmake_move(&mut self, mv: Move, undo: UndoInfo) {
+        self.history.pop();
+        let from = mv.from_sq();
+        let to = mv.to_sq();
+        self.side = self.side.opposite();
+
+        let moved = self.piece_at(to).expect("unmake_move missing dest piece");
+        self.move_piece_quiet(to, from, moved);
+
+        if let Some(cap) = undo.captured {
+            self.put_piece(to, cap);
+        }
+
+        self.halfmove_clock = undo.halfmove_clock;
+        self.fullmove_number = undo.fullmove_number;
+        self.hash = undo.hash;
+        self.mg_pst = undo.mg_pst;
+        self.eg_pst = undo.eg_pst;
+        self.phase = undo.phase;
+    }
+
+    #[inline]
+    pub fn make_null_move(&mut self) -> UndoInfo {
+        let prev_hash = self.hash;
+        let undo = UndoInfo {
+            captured: None,
+            halfmove_clock: self.halfmove_clock,
+            fullmove_number: self.fullmove_number,
+            hash: prev_hash,
+            mg_pst: self.mg_pst,
+            eg_pst: self.eg_pst,
+            phase: self.phase,
+        };
+        let mover = self.side;
+        self.side = mover.opposite();
+        self.hash ^= side_key();
+        self.halfmove_clock = self.halfmove_clock.saturating_add(1);
+        self.history.push(HistoryEntry {
+            hash: prev_hash,
+            halfmove_clock: undo.halfmove_clock,
+            is_capture: false,
+            gave_check: false,
+            mover,
+        });
+        undo
+    }
+
+    #[inline]
+    pub fn unmake_null_move(&mut self, undo: UndoInfo) {
+        self.history.pop();
+        self.side = self.side.opposite();
+        self.halfmove_clock = undo.halfmove_clock;
+        self.fullmove_number = undo.fullmove_number;
+        self.hash = undo.hash;
+    }
+
+    /// True if `side` has at least one Rook, Knight, Cannon, or Pawn (used for NMP zugzwang guard).
+    #[inline]
+    pub fn has_attacking_material(&self, color: Color) -> bool {
+        self.bb_pieces[Piece::new(color, PieceKind::Rook).index()].is_not_empty()
+            || self.bb_pieces[Piece::new(color, PieceKind::Knight).index()].is_not_empty()
+            || self.bb_pieces[Piece::new(color, PieceKind::Cannon).index()].is_not_empty()
+            || self.bb_pieces[Piece::new(color, PieceKind::Pawn).index()].is_not_empty()
+    }
+
+    /// Detects repetition against `history` since the last irreversible capture.
+    pub fn repetition_status(&self, search_ply: usize) -> RepetitionKind {
+        if search_ply == 0 || self.history.is_empty() {
+            return RepetitionKind::None;
+        }
+        let len = self.history.len();
+        let mut us_all_checks = true;
+        let mut opp_all_checks = true;
+        let us = self.side;
+
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            let entry = &self.history[i];
+            if entry.mover == us {
+                us_all_checks &= entry.gave_check;
+            } else {
+                opp_all_checks &= entry.gave_check;
+            }
+            if entry.hash == self.hash {
+                // In search, even first repeat flags cycle; only enforce 3-fold across game history
+                // when the cycle started before the search root (`distance > search_ply`).
+                let cycle_len = len - i;
+                let inside_search = cycle_len <= search_ply;
+                let mut prior_repeats = 0usize;
+                if !inside_search {
+                    let mut j = i;
+                    while j > 0 {
+                        j -= 1;
+                        if self.history[j].hash == self.hash {
+                            prior_repeats += 1;
+                            break;
+                        }
+                        if self.history[j].is_capture {
+                            break;
+                        }
+                    }
+                }
+                if inside_search || prior_repeats >= 1 {
+                    return match (us_all_checks, opp_all_checks) {
+                        (false, true) => RepetitionKind::PerpetualCheckBy(us.opposite()),
+                        (true, false) => RepetitionKind::PerpetualCheckBy(us),
+                        _ => RepetitionKind::Draw,
+                    };
+                }
+            }
+            if entry.is_capture {
+                break;
+            }
+        }
+        RepetitionKind::None
+    }
+
+    /// Applies a 4-char UCI move string (like `h2e2`) if legal.
+    pub fn apply_uci_move(&mut self, uci: &str) -> Result<Move, String> {
+        let mut buf = crate::movegen::MoveList::new();
+        crate::movegen::generate_legal(self, &mut buf);
+        for mv in buf.as_slice() {
+            if mv.to_uci().eq_ignore_ascii_case(uci.trim()) {
+                self.make_move(*mv);
+                return Ok(*mv);
+            }
+        }
+        Err(format!("illegal uci move: {uci}"))
+    }
+}

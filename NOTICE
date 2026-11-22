@@ -1,0 +1,11 @@
+XiangqiX Engine / xiangqix-engine (xiangqix.com)
+Copyright (c) 2026 XiangqiX / 象棋X contributors
+
+Clean-room Rust implementation of a Xiangqi (Chinese Chess) UCI engine.
+Dual-licensed under MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
+
+Trademark Notice (Apache-2.0 Section 6):
+The MIT and Apache-2.0 licenses do NOT grant permission to use the trade names,
+trademarks, service marks, or product names "象棋X", "XiangqiX",
+"xiangqix-engine", or "xiangqix.com", except as required for reasonable and
+customary use in describing the origin of the work.
