@@ -261,3 +261,81 @@ fn uci_subprocess_handshake_multipv_and_async_stop() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn uci_evalfile_v2_updates_eval_and_searches_cleanly() {
+    struct TempCleanup(std::path::PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let tmp_path =
+        std::env::temp_dir().join(format!("xiangqix_v2_uci_test_{}.xqnn", std::process::id()));
+    let _guard = TempCleanup(tmp_path.clone());
+    let weights = xiangqix_engine::NnueWeights::new_deterministic_test();
+    weights.save_to_file(&tmp_path).expect("save temp .xqnn v2");
+
+    let bin = env!("CARGO_BIN_EXE_xiangqix-engine");
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xiangqix-engine");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+
+    writeln!(stdin, "uci").unwrap();
+    stdin.flush().unwrap();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim() == "uciok" {
+            break;
+        }
+        line.clear();
+    }
+
+    writeln!(
+        stdin,
+        "setoption name EvalFile value {}",
+        tmp_path.display()
+    )
+    .unwrap();
+    writeln!(stdin, "isready").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "readyok");
+
+    writeln!(stdin, "position startpos").unwrap();
+    writeln!(stdin, "eval").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("mode=nnue "),
+        "expected mode=nnue after EvalFile load, got: {line}"
+    );
+
+    writeln!(stdin, "go depth 3").unwrap();
+    stdin.flush().unwrap();
+    let mut got_bestmove = false;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim().starts_with("bestmove ") {
+            got_bestmove = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(got_bestmove, "expected bestmove using loaded .xqnn v2");
+
+    writeln!(stdin, "quit").unwrap();
+    stdin.flush().unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

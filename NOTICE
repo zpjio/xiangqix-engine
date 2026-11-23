@@ -4,6 +4,11 @@ Copyright (c) 2026 XiangqiX / 象棋X contributors
 Clean-room Rust implementation of a Xiangqi (Chinese Chess) UCI engine.
 Dual-licensed under MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
 
+Evaluation weights provenance:
+No third-party neural-network weights are bundled or redistributed. Any `.xqnn`
+network shipped with this engine is self-trained. No third-party engine code is
+linked into or distributed with this crate.
+
 Trademark Notice (Apache-2.0 Section 6):
 The MIT and Apache-2.0 licenses do NOT grant permission to use the trade names,
 trademarks, service marks, or product names "象棋X", "XiangqiX",

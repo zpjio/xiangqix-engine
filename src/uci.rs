@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
-use crate::eval::HceEvaluator;
 use crate::movegen::perft;
 use crate::position::Position;
 use crate::run_bench;
@@ -37,6 +36,7 @@ enum WorkerCmd {
     SetContempt(i32),
     SetShowWdl(bool),
     ClearHash,
+    Eval(Box<Position>),
     Sync(mpsc::Sender<()>),
     Quit,
 }
@@ -149,6 +149,10 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                     engine.config.show_wdl = flag;
                 }
                 WorkerCmd::ClearHash => engine.clear_hash(),
+                WorkerCmd::Eval(pos) => {
+                    let summary = engine.explain_position(&pos);
+                    send_line(&worker_out, &format!("info string eval {summary}"));
+                }
                 WorkerCmd::Sync(ack) => {
                     let _ = ack.send(());
                 }
@@ -315,8 +319,7 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 send_line(&out, &format!("info string fen {}", pos.to_fen()));
             }
             "eval" => {
-                let summary = HceEvaluator.explain(&pos);
-                send_line(&out, &format!("info string eval {summary}"));
+                let _ = tx.send(WorkerCmd::Eval(Box::new(pos.clone())));
             }
             "perft" => {
                 let d = tokens

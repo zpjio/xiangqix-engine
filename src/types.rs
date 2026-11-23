@@ -227,6 +227,14 @@ impl Square {
         Self(r * FILES + f)
     }
 
+    /// Horizontal mirror `(8 - file, rank)` for palace king-bucket symmetry.
+    #[inline]
+    pub const fn flip_horizontal(self) -> Self {
+        let f = (FILES - 1) - self.file();
+        let r = self.rank();
+        Self(r * FILES + f)
+    }
+
     pub fn from_uci(s: &str) -> Option<Self> {
         let b = s.as_bytes();
         if b.len() != 2 {

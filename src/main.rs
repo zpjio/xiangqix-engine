@@ -3,24 +3,38 @@
 use std::process::ExitCode;
 
 use xiangqix_engine::eval::nnue::run_nnue_tune;
-use xiangqix_engine::eval::HceEvaluator;
-use xiangqix_engine::matchplay::{run_sprt, MatchLimit};
+use xiangqix_engine::matchplay::{run_sprt, MatchLimit, SprtConfig};
 use xiangqix_engine::movegen::perft;
+use xiangqix_engine::search::{SearchConfig, SearchEngine};
 use xiangqix_engine::tuning::{run_datagen, run_texel_tune};
-use xiangqix_engine::{run_bench_threads, uci, Position, ENGINE_DISPLAY_NAME};
+use xiangqix_engine::{run_bench_with_eval, uci, Position, ENGINE_DISPLAY_NAME};
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn positional_args(args: &[String], flags_with_val: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if flags_with_val.iter().any(|f| *f == args[i]) {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }
 
 fn print_help() {
     println!("{ENGINE_DISPLAY_NAME}");
     println!("Usage:");
     println!("  xiangqix-engine                       Start interactive UCI protocol loop");
-    println!("  xiangqix-engine bench [depth] [threads]");
+    println!("  xiangqix-engine bench [depth] [threads] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine perft [depth]");
-    println!("  xiangqix-engine eval [fen]");
-    println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--games N] [--movetime MS | --nodes N] [--threads T] [--concurrency C]");
+    println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
+    println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--games N] [--movetime MS | --nodes N] [--threads T] [--concurrency C]");
     println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--out <file>]");
     println!("  xiangqix-engine tune --data <file> [--epochs N]");
     println!("  xiangqix-engine tune-nnue --data <file> [--epochs N] [--out <net.xqnn>]");
@@ -36,15 +50,29 @@ fn main() -> ExitCode {
             print_help();
         }
         Some("bench") => {
-            let depth = args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(5);
-            let threads = args
-                .get(2)
+            let evalfile = parse_flag(&args[1..], "--evalfile");
+            let pos_args = positional_args(&args[1..], &["--evalfile"]);
+            let depth = pos_args
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(5);
+            let threads = pos_args
+                .get(1)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, 64);
-            let (nodes, ms) = run_bench_threads(depth, threads);
-            let nps = (nodes as u128 * 1000) / ms;
-            println!("bench depth={depth} threads={threads} nodes={nodes} time={ms}ms nps={nps}");
+            match run_bench_with_eval(depth, threads, evalfile.as_deref()) {
+                Ok((nodes, ms)) => {
+                    let nps = (nodes as u128 * 1000) / ms;
+                    println!(
+                        "bench depth={depth} threads={threads} nodes={nodes} time={ms}ms nps={nps}"
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         Some("perft") => {
             let depth = args
@@ -57,18 +85,30 @@ fn main() -> ExitCode {
             println!("perft({depth}) = {nodes}");
         }
         Some("eval") => {
-            let fen = if args.len() > 1 {
-                args[1..].join(" ")
-            } else {
+            let evalfile = parse_flag(&args[1..], "--evalfile");
+            let fen_tokens = positional_args(&args[1..], &["--evalfile"]);
+            let fen = if fen_tokens.is_empty() {
                 xiangqix_engine::START_FEN.to_string()
+            } else {
+                fen_tokens.join(" ")
             };
-            match Position::from_fen(&fen) {
-                Ok(pos) => println!("eval {}", HceEvaluator.explain(&pos)),
+            let pos = match Position::from_fen(&fen) {
+                Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: invalid FEN: {e}");
                     return ExitCode::FAILURE;
                 }
+            };
+            let mut engine = SearchEngine::new(SearchConfig::default());
+            if let Some(ef) = evalfile.as_deref() {
+                if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") {
+                    engine.config.use_nnue = false;
+                } else if let Err(e) = engine.load_nnue_file(ef) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
+            println!("eval {}", engine.explain_position(&pos));
         }
         Some("sprt") => {
             let Some(engine1) = parse_flag(&args, "--engine1") else {
@@ -79,6 +119,19 @@ fn main() -> ExitCode {
                 eprintln!("error: missing required flag --engine2 <path>");
                 return ExitCode::FAILURE;
             };
+            let evalfile1 = parse_flag(&args, "--evalfile1");
+            let evalfile2 = parse_flag(&args, "--evalfile2");
+            for (flag, ef) in [("--evalfile1", &evalfile1), ("--evalfile2", &evalfile2)] {
+                if let Some(ef) = ef {
+                    let special = ef.eq_ignore_ascii_case("none")
+                        || ef.eq_ignore_ascii_case("hce")
+                        || ef.eq_ignore_ascii_case("<internal>");
+                    if !special && !std::path::Path::new(ef).exists() {
+                        eprintln!("error: {flag} not found: '{ef}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             let games = parse_flag(&args, "--games")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(40);
@@ -98,7 +151,16 @@ fn main() -> ExitCode {
                     .unwrap_or(80);
                 MatchLimit::MovetimeMs(ms)
             };
-            run_sprt(&engine1, &engine2, games, limit, threads, concurrency);
+            run_sprt(SprtConfig {
+                engine1: &engine1,
+                engine2: &engine2,
+                evalfile1: evalfile1.as_deref(),
+                evalfile2: evalfile2.as_deref(),
+                games,
+                limit,
+                threads,
+                concurrency,
+            });
         }
         Some("datagen") => {
             let games = parse_flag(&args, "--games")

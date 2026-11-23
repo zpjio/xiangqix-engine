@@ -17,6 +17,18 @@ pub enum MatchLimit {
     Nodes(u64),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SprtConfig<'a> {
+    pub engine1: &'a str,
+    pub engine2: &'a str,
+    pub evalfile1: Option<&'a str>,
+    pub evalfile2: Option<&'a str>,
+    pub games: usize,
+    pub limit: MatchLimit,
+    pub threads: usize,
+    pub concurrency: usize,
+}
+
 struct UciSubprocess {
     child: Child,
     stdin: ChildStdin,
@@ -24,7 +36,7 @@ struct UciSubprocess {
 }
 
 impl UciSubprocess {
-    fn spawn(path: &str, threads: usize) -> Self {
+    fn spawn(path: &str, threads: usize, evalfile: Option<&str>) -> Self {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -45,6 +57,24 @@ impl UciSubprocess {
             "setoption name Threads value {}",
             threads.clamp(1, 16)
         ));
+        if let Some(ef) = evalfile {
+            if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") {
+                proc.send("setoption name Use NNUE value false");
+            } else if ef.eq_ignore_ascii_case("<internal>") {
+                proc.send("setoption name Use NNUE value true");
+                proc.send("setoption name EvalFile value <internal>");
+            } else {
+                assert!(
+                    std::path::Path::new(ef).exists(),
+                    "evalfile not found: '{ef}'"
+                );
+                let resolved = std::fs::canonicalize(ef)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| ef.to_string());
+                proc.send("setoption name Use NNUE value true");
+                proc.send(&format!("setoption name EvalFile value {resolved}"));
+            }
+        }
         proc.send("isready");
         proc.wait_for("readyok");
         proc
@@ -231,16 +261,9 @@ fn erf_approx(x: f64) -> f64 {
     sign * y
 }
 
-pub fn run_sprt(
-    engine1: &str,
-    engine2: &str,
-    games: usize,
-    limit: MatchLimit,
-    threads: usize,
-    concurrency: usize,
-) {
-    let pairs = (games / 2).max(1);
-    let workers = concurrency.clamp(1, 16).min(pairs);
+pub fn run_sprt(cfg: SprtConfig<'_>) {
+    let pairs = (cfg.games / 2).max(1);
+    let workers = cfg.concurrency.clamp(1, 16).min(pairs);
     let next_pair = AtomicUsize::new(0);
 
     // Pentanomial buckets for engine1 score per pair: [0.0, 0.5, 1.0, 1.5, 2.0]
@@ -253,8 +276,8 @@ pub fn run_sprt(
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
-                let mut p1 = UciSubprocess::spawn(engine1, threads);
-                let mut p2 = UciSubprocess::spawn(engine2, threads);
+                let mut p1 = UciSubprocess::spawn(cfg.engine1, cfg.threads, cfg.evalfile1);
+                let mut p2 = UciSubprocess::spawn(cfg.engine2, cfg.threads, cfg.evalfile2);
 
                 loop {
                     let pair_idx = next_pair.fetch_add(1, Ordering::Relaxed);
@@ -264,11 +287,11 @@ pub fn run_sprt(
                     let opening = generate_opening_position(900_001 + pair_idx as u64 * 17, 4);
 
                     // Game A: engine1 = Red, engine2 = Black
-                    let red_score_a = play_single_game(&mut p1, &mut p2, &opening, limit);
+                    let red_score_a = play_single_game(&mut p1, &mut p2, &opening, cfg.limit);
                     let e1_a = red_score_a;
 
                     // Game B: engine2 = Red, engine1 = Black
-                    let red_score_b = play_single_game(&mut p2, &mut p1, &opening, limit);
+                    let red_score_b = play_single_game(&mut p2, &mut p1, &opening, cfg.limit);
                     let e1_b = 1.0 - red_score_b;
 
                     for s in [e1_a, e1_b] {
@@ -330,10 +353,19 @@ pub fn run_sprt(
     let s1 = elo_to_s(20.0);
     let llr = (mu - 0.5 * (s0 + s1)) * (s1 - s0) / (var / total_pairs).max(1e-6);
 
+    let label1 = match cfg.evalfile1 {
+        Some(ef) => format!("{} ({ef})", cfg.engine1),
+        None => cfg.engine1.to_string(),
+    };
+    let label2 = match cfg.evalfile2 {
+        Some(ef) => format!("{} ({ef})", cfg.engine2),
+        None => cfg.engine2.to_string(),
+    };
+
     println!(
         "Score of {} vs {}: {} - {} - {} [{:.3}] {}",
-        engine1,
-        engine2,
+        label1,
+        label2,
         wins,
         losses,
         draws,

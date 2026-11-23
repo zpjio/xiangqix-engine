@@ -585,7 +585,7 @@ pub struct HceEvaluator;
 
 impl HceEvaluator {
     #[inline]
-    fn has_winning_material(pos: &Position) -> bool {
+    pub fn has_winning_material(pos: &Position) -> bool {
         pos.phase > 0
             || (pos.bb_pieces[Piece::new(Color::Red, PieceKind::Pawn).index()]
                 | pos.bb_pieces[Piece::new(Color::Black, PieceKind::Pawn).index()])
@@ -619,8 +619,30 @@ impl HceEvaluator {
         (raw_tapered * scale_12) / 12 + params.tempo
     }
 
-    /// Hybrid evaluation combining Tapered HCE with the incremental SIMD NNUE accumulator
-    /// (or an external custom `NnueWeights` network when loaded via `EvalFile`).
+    /// Evaluates a pre-maintained HalfKA `NnueAccumulator` in Pure NNUE mode with
+    /// endgame fortress scaling as a low-phase safety guard.
+    #[inline]
+    pub fn evaluate_pure_nnue_acc(
+        pos: &Position,
+        acc: &crate::eval::nnue::NnueAccumulator,
+        weights: &crate::eval::nnue::NnueWeights,
+    ) -> i32 {
+        if !Self::has_winning_material(pos) {
+            return 0;
+        }
+        let raw = weights.evaluate_accumulator(acc, pos.side);
+        if pos.phase <= 16 {
+            let us_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side);
+            let them_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side.opposite());
+            let scale_12 = crate::endgame::compute_endgame_scale_12(&us_mat, &them_mat, raw);
+            (raw * scale_12) / 12
+        } else {
+            raw
+        }
+    }
+
+    /// Evaluates `pos` in Pure NNUE mode when an external `.xqnn` v2 network is active and
+    /// `use_nnue` is enabled; otherwise falls back to Tapered HCE + endgame bonus.
     #[inline]
     pub fn evaluate_hybrid(
         &self,
@@ -631,39 +653,58 @@ impl HceEvaluator {
         if !Self::has_winning_material(pos) {
             return 0;
         }
-        let hce_cp = self.evaluate_with_params(pos, &DEFAULT_PARAMS)
-            + crate::endgame::evaluate_endgame_bonus(pos);
-        if !use_nnue {
-            return hce_cp;
+        if let Some(w) = custom_nnue.filter(|_| use_nnue) {
+            let mut acc = crate::eval::nnue::NnueAccumulator::zeroed();
+            acc.refresh(pos, w);
+            return Self::evaluate_pure_nnue_acc(pos, &acc, w);
         }
-        let nnue_cp = match custom_nnue {
-            Some(w) => w.evaluate_position(pos),
-            None => crate::eval::nnue::DEFAULT_NNUE.evaluate_accumulator(&pos.nnue_acc, pos.side),
-        };
-        hce_cp + nnue_cp
+        self.evaluate_with_params(pos, &DEFAULT_PARAMS)
+            + crate::endgame::evaluate_endgame_bonus(pos)
     }
 
-    /// Formats a diagnostic summary of the current position's static evaluation.
-    pub fn explain(&self, pos: &Position) -> String {
+    /// Formats a diagnostic summary of the current position's static evaluation using the
+    /// active Pure NNUE (`EvalFile`) or Tapered HCE fallback mode.
+    pub fn explain_with_nnue(
+        &self,
+        pos: &Position,
+        use_nnue: bool,
+        custom_nnue: Option<&crate::eval::nnue::NnueWeights>,
+    ) -> String {
         let f = extract_features(pos);
-        let hce_cp = evaluate_features_with_params(&f, &DEFAULT_PARAMS);
-        let nnue_cp = if Self::has_winning_material(pos) {
-            crate::eval::nnue::DEFAULT_NNUE.evaluate_accumulator(&pos.nnue_acc, pos.side)
+        let hce_cp = if Self::has_winning_material(pos) {
+            evaluate_features_with_params(&f, &DEFAULT_PARAMS)
+                + crate::endgame::evaluate_endgame_bonus(pos)
         } else {
             0
         };
-        let total_cp = hce_cp + nnue_cp;
+        if let Some(w) = custom_nnue.filter(|_| use_nnue) {
+            let nnue_raw = if Self::has_winning_material(pos) {
+                w.evaluate_position(pos)
+            } else {
+                0
+            };
+            let total_cp = self.evaluate_hybrid(pos, true, Some(w));
+            let red_cp = if pos.side == Color::Red {
+                total_cp
+            } else {
+                -total_cp
+            };
+            return format!(
+                "mode=nnue stm={:?} cp={} (nnue_raw={:+} hce={} red_cp={:+}) phase={}/{} scale={}/12",
+                pos.side, total_cp, nnue_raw, hce_cp, red_cp, f.phase, MAX_PHASE, f.scale_12
+            );
+        }
+        let total_cp = hce_cp;
         let red_cp = if pos.side == Color::Red {
             total_cp
         } else {
             -total_cp
         };
         format!(
-            "stm={:?} cp={} (hce={} nnue={:+} red_cp={:+}) phase={}/{} scale={}/12 pst_mg={:+} pst_eg={:+}",
+            "mode=hce stm={:?} cp={} (hce={} red_cp={:+}) phase={}/{} scale={}/12 pst_mg={:+} pst_eg={:+}",
             pos.side,
             total_cp,
             hce_cp,
-            nnue_cp,
             red_cp,
             f.phase,
             MAX_PHASE,
@@ -671,6 +712,11 @@ impl HceEvaluator {
             f.pst_mg_diff,
             f.pst_eg_diff
         )
+    }
+
+    /// Formats a diagnostic summary of the current position's static HCE evaluation.
+    pub fn explain(&self, pos: &Position) -> String {
+        self.explain_with_nnue(pos, false, None)
     }
 }
 

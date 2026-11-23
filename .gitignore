@@ -3,3 +3,14 @@ Cargo.lock
 **/*.rs.bk
 *.swp
 .DS_Store
+
+# Python tooling byproducts
+__pycache__/
+*.pyc
+
+# Training workspace: never commit engine binaries, third-party nets or trained weights
+training/
+*.nnue
+*.xqnn
+*.xqnn.bak
+*.epd

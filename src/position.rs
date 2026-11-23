@@ -6,7 +6,6 @@ use crate::attacks::{
 };
 use crate::bitboard::{Bitboard, FILE_MASKS};
 use crate::eval::hce::{pst_eg, pst_mg, PIECE_PHASE};
-use crate::eval::nnue::NnueAccumulator;
 use crate::types::{Color, Move, Piece, PieceKind, Square, FILES, NUM_PIECES, NUM_SQUARES, RANKS};
 use crate::zobrist::{piece_key, side_key};
 
@@ -40,7 +39,6 @@ pub struct UndoInfo {
     pub mg_pst: [i32; 2],
     pub eg_pst: [i32; 2],
     pub phase: i32,
-    pub nnue_acc: NnueAccumulator,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +56,6 @@ pub struct Position {
     pub mg_pst: [i32; 2],
     pub eg_pst: [i32; 2],
     pub phase: i32,
-    pub nnue_acc: NnueAccumulator,
     pub history: Vec<HistoryEntry>,
 }
 
@@ -87,7 +84,6 @@ impl Position {
             mg_pst: [0; 2],
             eg_pst: [0; 2],
             phase: 0,
-            nnue_acc: NnueAccumulator::default(),
             history: Vec::with_capacity(256),
         }
     }
@@ -113,7 +109,6 @@ impl Position {
         self.mg_pst[c] += pst_mg(piece, sq);
         self.eg_pst[c] += pst_eg(piece, sq);
         self.phase += PIECE_PHASE[piece.kind().index()];
-        self.nnue_acc.add_piece(piece, sq);
         if piece.kind() == PieceKind::King {
             self.king_sq[c] = sq;
         }
@@ -132,7 +127,6 @@ impl Position {
         self.mg_pst[c] -= pst_mg(piece, sq);
         self.eg_pst[c] -= pst_eg(piece, sq);
         self.phase -= PIECE_PHASE[piece.kind().index()];
-        self.nnue_acc.remove_piece(piece, sq);
         piece
     }
 
@@ -155,7 +149,6 @@ impl Position {
         self.hash ^= piece_key(piece, from) ^ piece_key(piece, to);
         self.mg_pst[c] += pst_mg(piece, to) - pst_mg(piece, from);
         self.eg_pst[c] += pst_eg(piece, to) - pst_eg(piece, from);
-        self.nnue_acc.move_piece(piece, from, to);
         if piece.kind() == PieceKind::King {
             self.king_sq[c] = to;
         }
@@ -364,7 +357,6 @@ impl Position {
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
-            nnue_acc: self.nnue_acc,
         };
 
         let mover = self.side;
@@ -448,7 +440,6 @@ impl Position {
         self.mg_pst = undo.mg_pst;
         self.eg_pst = undo.eg_pst;
         self.phase = undo.phase;
-        self.nnue_acc = undo.nnue_acc;
     }
 
     #[inline]
@@ -462,7 +453,6 @@ impl Position {
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
-            nnue_acc: self.nnue_acc,
         };
         let mover = self.side;
         self.side = mover.opposite();
@@ -582,7 +572,6 @@ impl Position {
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
-            nnue_acc: self.nnue_acc,
             history: Vec::new(),
         }
     }

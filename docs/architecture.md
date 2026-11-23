@@ -10,8 +10,9 @@
 3. **Concurrent-Ready Core**:
    - Lockless 16-byte `AtomicTTEntry` (`key_xor_data: AtomicU64`, `data: AtomicU64`) shared across helper workers via Lazy SMP (`std::thread::scope`) with per-thread `SearchHeuristics`, root PV hint preservation, and depth staggering.
    - Dedicated UCI worker thread with non-blocking `stop` / `ponderhit` / `isready` / `quit` handling (`<1 ms` stop latency and strict post-`stop`/`ucinewgame` `readyok` barrier ordering) plus `searchmoves` and `banmoves` root filtering.
-4. **Pluggable & Tunable Evaluation (`Evaluator` trait + Incremental SIMD NNUE + Endgame Knowledge)**:
-   - Parameterized `HceEvaluator` (`HceParams` + `EvalFeatures`) shares incremental MG/EG PST hooks with `Position` and combines with a clean-room quantized SIMD NNUE (`1260 -> 32x2 -> 1`, incremental `NnueAccumulator` on `Position` / `UndoInfo`, `aarch64` NEON acceleration, `.xqnn` binary serialization with FNV-1a checksum, and full sparse L1+L2 Adam backprop `tune-nnue` trainer) plus `src/endgame.rs` classical Xiangqi fortress scaling (`例胜 / 例和定式`) and endgame king-assist / pawn-proximity evaluation.
+4. **Pluggable & Tunable Evaluation (`Evaluator` trait + optional NNUE + Endgame Knowledge)**:
+   - Parameterized `HceEvaluator` (`HceParams` + `EvalFeatures`) shares incremental MG/EG PST hooks with `Position` and adds `src/endgame.rs` classical Xiangqi fortress scaling (`例胜 / 例和定式`) plus endgame king-assist / pawn-proximity evaluation.
+   - Optional Pure NNUE evaluation through `EvalFile`: independently implemented 6-bucket HalfKA SCReLU net (`7560 -> 256x2 -> 1`), dual-perspective incremental `NnueAccumulator` stack in search, `aarch64` NEON / scalar forward passes, `.xqnn` v2 serialization with FNV-1a checksum, and a CPU AdamW `tune-nnue` trainer. No weights are bundled: without a loaded `.xqnn` the engine evaluates with Tapered HCE.
 5. **Commercial Embeddable SDK, Opening Book & Dual UCI/UCCI Protocol**:
    - In-process C-ABI FFI (`src/ffi.rs`: `xiangqix_engine_create`, `xiangqix_engine_search`, `xiangqix_engine_stop`, `xiangqix_engine_destroy`) for desktop/mobile/Web host integration without subprocess overhead.
    - Zobrist-keyed `OpeningBook` (`src/book.rs`) with built-in classical Xiangqi repertoire and external `BookFile` loader.
@@ -27,6 +28,6 @@
 ## 3. Evolution Roadmap
 
 - **M1 (Done)**: Bitboard core, exact Perft & `xq_rules` Golden Oracle parity, lockless TT, PVS + Aspiration + QSearch + NMP + RFP + LMR + MultiPV, Tapered HCE, Skill Level, async UCI.
-- **M2 (Current · v0.2.0)**: Exact Xiangqi SEE (`see_ge` with Rook/Cannon x-rays & Knight-leg unblocking), Perpetual Chase (`长捉`) adjudication, Lazy SMP (`Threads` up to 64), modern pruning (`Improving`, Razoring, IIR, LMP, Futility, QSearch TT+SEE, Capture History, NMP verification), enriched Xiangqi HCE + self-play `datagen` & Texel `tune`, and built-in paired-opening UCI `sprt` harness (`+223.3 ± 91.6 Elo` vs M1).
-- **M3**: Clean-room self-trained NNUE (`768 -> N -> 1` or HalfKA) with AVX2 / NEON SIMD accumulator updates, packaged under `XiangqiX-Asset-1.0`.
-- **M4**: Large-scale self-play NNUE/HCE training + continuous SPRT Elo gating.
+- **M2 (Shipped in v0.2.0)**: Exact Xiangqi SEE (`see_ge` with Rook/Cannon x-rays & Knight-leg unblocking), Perpetual Chase (`长捉`) adjudication, Lazy SMP (`Threads` up to 64), modern pruning (`Improving`, Razoring, IIR, LMP, Futility, QSearch TT+SEE, Capture History, NMP verification), enriched Xiangqi HCE + self-play `datagen` & Texel `tune`, and built-in paired-opening UCI `sprt` harness (`+223.3 ± 91.6 Elo` vs M1).
+- **M3 (Current)**: Self-trained NNUE landing — `.xqnn` v2 6-bucket HalfKA SCReLU (`7560 -> 256x2 -> 1`) with incremental accumulator updates (`aarch64` NEON + scalar fallback), CPU `tune-nnue` trainer, and per-side `EvalFile` forwarding in `sprt`. Weights are trained, not vendored.
+- **M4**: Large-scale self-play NNUE/HCE training + continuous SPRT Elo gating; wider L1 / more king buckets once the current net plateaus.

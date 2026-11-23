@@ -18,7 +18,7 @@ pub mod uci;
 pub mod zobrist;
 
 pub use book::{OpeningBook, DEFAULT_BOOK};
-pub use eval::{NnueAccumulator, NnueWeights, DEFAULT_NNUE};
+pub use eval::{NnueAccumulator, NnueWeights};
 pub use notation::{move_to_chinese, parse_chinese_move};
 pub use position::{Position, START_FEN};
 pub use search::{SearchConfig, SearchEngine, SearchLimits, SearchLine, SearchOutcome};
@@ -36,6 +36,15 @@ pub fn run_bench(depth: u32) -> (u64, u128) {
 
 /// Runs the multi-position benchmark with the specified Lazy SMP thread count.
 pub fn run_bench_threads(depth: u32, threads: usize) -> (u64, u128) {
+    run_bench_with_eval(depth, threads, None).expect("default internal bench")
+}
+
+/// Runs the multi-position benchmark with optional `EvalFile` (`.xqnn` v2 or `"none"`/`"hce"`).
+pub fn run_bench_with_eval(
+    depth: u32,
+    threads: usize,
+    evalfile: Option<&str>,
+) -> Result<(u64, u128), String> {
     const BENCH_FENS: [&str; 4] = [
         START_FEN,
         "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 b - - 1 2",
@@ -48,6 +57,14 @@ pub fn run_bench_threads(depth: u32, threads: usize) -> (u64, u128) {
         threads: threads.clamp(1, 64),
         ..SearchConfig::default()
     });
+    if let Some(ef) = evalfile {
+        if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") {
+            engine.config.use_nnue = false;
+        } else {
+            engine.config.use_nnue = true;
+            engine.load_nnue_file(ef)?;
+        }
+    }
     let limits = SearchLimits {
         depth: Some(depth.clamp(1, 14)),
         ..SearchLimits::default()
@@ -62,5 +79,5 @@ pub fn run_bench_threads(depth: u32, threads: usize) -> (u64, u128) {
         total_nodes = total_nodes.saturating_add(outcome.nodes);
     }
 
-    (total_nodes, start.elapsed().as_millis().max(1))
+    Ok((total_nodes, start.elapsed().as_millis().max(1)))
 }

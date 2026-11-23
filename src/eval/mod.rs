@@ -4,7 +4,7 @@ pub mod hce;
 pub mod nnue;
 
 pub use hce::HceEvaluator;
-pub use nnue::{NnueAccumulator, NnueWeights, DEFAULT_NNUE};
+pub use nnue::{NnueAccumulator, NnueWeights};
 
 use crate::position::Position;
 use crate::types::{Move, Piece};
