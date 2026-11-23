@@ -550,9 +550,13 @@ pub fn extract_features(pos: &Position) -> EvalFeatures {
 
     let mut mg = pst_mg_diff;
     let mut eg = pst_eg_diff;
-    for i in 0..NUM_HCE_FEATURES {
-        mg += feats[i] * DEFAULT_PARAMS.mg[i];
-        eg += feats[i] * DEFAULT_PARAMS.eg[i];
+    for (&feat, (mg_w, eg_w)) in feats
+        .iter()
+        .zip(DEFAULT_PARAMS.mg.iter().zip(DEFAULT_PARAMS.eg.iter()))
+        .take(NUM_HCE_FEATURES)
+    {
+        mg += feat * mg_w;
+        eg += feat * eg_w;
     }
     let phase = pos.phase.clamp(0, MAX_PHASE);
     let raw_tapered = (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
@@ -630,7 +634,7 @@ impl HceEvaluator {
         if !Self::has_winning_material(pos) {
             return 0;
         }
-        let raw = weights.evaluate_accumulator(acc, pos.side);
+        let raw = weights.evaluate_accumulator(acc, pos.side, pos.occ.count() as usize);
         if pos.phase <= 16 {
             let us_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side);
             let them_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side.opposite());

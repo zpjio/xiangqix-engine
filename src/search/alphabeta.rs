@@ -13,7 +13,8 @@ use crate::search::see::{piece_see_value, see_ge};
 use crate::search::time::{SearchLimits, TimeManager};
 use crate::tt::{Bound, TranspositionTable, EVAL_NONE_I32};
 use crate::types::{
-    Move, Piece, Square, INF_SCORE, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, PERPETUAL_PENALTY,
+    Color, Move, Piece, PieceKind, Square, INF_SCORE, MATE_SCORE, MATE_THRESHOLD, MAX_PLY,
+    PERPETUAL_PENALTY,
 };
 
 static LMR_TABLE: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
@@ -160,12 +161,48 @@ pub struct SearchEngine {
     pub config: SearchConfig,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AccDelta {
+    moved: Piece,
+    from: Square,
+    to: Square,
+    captured: Option<Piece>,
+    is_null: bool,
+}
+
+impl AccDelta {
+    const NONE: Self = Self {
+        moved: Piece::new(Color::Red, PieceKind::King),
+        from: Square::from_index_unchecked(0),
+        to: Square::from_index_unchecked(0),
+        captured: None,
+        is_null: true,
+    };
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LazyAccEntry {
+    acc: NnueAccumulator,
+    delta: AccDelta,
+    computed: [bool; 2],
+}
+
+impl LazyAccEntry {
+    const fn empty() -> Self {
+        Self {
+            acc: NnueAccumulator::zeroed(),
+            delta: AccDelta::NONE,
+            computed: [false; 2],
+        }
+    }
+}
+
 struct SearchWorker<'a> {
     tt: &'a TranspositionTable,
     heuristics: &'a mut SearchHeuristics,
     evaluator: &'a HceEvaluator,
     active_nnue: Option<&'a NnueWeights>,
-    acc_stack: Vec<NnueAccumulator>,
+    acc_stack: Vec<LazyAccEntry>,
     contempt: i32,
     tm: &'a TimeManager,
     stop_flag: &'a AtomicBool,
@@ -750,10 +787,11 @@ fn pick_skill_line(lines: &[SearchLine], skill: u8, seed: u64) -> &SearchLine {
     &lines[best_idx]
 }
 
-fn init_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>) -> Vec<NnueAccumulator> {
+fn init_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>) -> Vec<LazyAccEntry> {
     if let Some(w) = active_nnue {
-        let mut stack = vec![NnueAccumulator::zeroed(); MAX_PLY + 2];
-        stack[0].refresh(pos, w);
+        let mut stack = vec![LazyAccEntry::empty(); MAX_PLY + 2];
+        stack[0].acc.refresh(pos, w);
+        stack[0].computed = [true, true];
         stack
     } else {
         Vec::new()
@@ -762,33 +800,91 @@ fn init_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>) -> Vec<Nnue
 
 impl<'a> SearchWorker<'a> {
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn push_nnue_move(
         &mut self,
         ply: usize,
-        pos_after: &Position,
         moved: Piece,
         from: Square,
         to: Square,
         captured: Option<Piece>,
     ) {
-        if let Some(w) = self.active_nnue {
-            let (left, right) = self.acc_stack.split_at_mut(ply + 1);
-            right[0].apply_move_from(&left[ply], pos_after, moved, from, to, captured, w);
+        if self.active_nnue.is_some() {
+            let entry = &mut self.acc_stack[ply + 1];
+            entry.delta = AccDelta {
+                moved,
+                from,
+                to,
+                captured,
+                is_null: false,
+            };
+            entry.computed = [false, false];
         }
     }
 
     #[inline]
     fn push_nnue_null(&mut self, ply: usize) {
         if self.active_nnue.is_some() {
-            self.acc_stack[ply + 1] = self.acc_stack[ply];
+            let entry = &mut self.acc_stack[ply + 1];
+            entry.delta.is_null = true;
+            entry.computed = [false, false];
         }
     }
 
     #[inline]
-    fn evaluate_pos(&self, pos: &Position, ply: usize) -> i32 {
+    fn ensure_nnue_computed(&mut self, pos: &Position, ply: usize, w: &NnueWeights) {
+        for persp in [Color::Red, Color::Black] {
+            let p_idx = persp.index();
+            if self.acc_stack[ply].computed[p_idx] {
+                continue;
+            }
+
+            let mut base = ply;
+            let mut need_refresh = false;
+            while base > 0 && !self.acc_stack[base].computed[p_idx] {
+                let d = self.acc_stack[base].delta;
+                if !d.is_null && d.moved.kind() == PieceKind::King && d.moved.color() == persp {
+                    need_refresh = true;
+                    break;
+                }
+                base -= 1;
+            }
+
+            if need_refresh || !self.acc_stack[base].computed[p_idx] {
+                self.acc_stack[ply].acc.refresh_perspective(pos, persp, w);
+                self.acc_stack[ply].computed[p_idx] = true;
+                continue;
+            }
+
+            for cur in (base + 1)..=ply {
+                let d = self.acc_stack[cur].delta;
+                let (left, right) = self.acc_stack.split_at_mut(cur);
+                let prev_entry = &left[cur - 1];
+                let cur_entry = &mut right[0];
+                if d.is_null {
+                    cur_entry.acc.v[p_idx] = prev_entry.acc.v[p_idx];
+                    cur_entry.acc.bucket[p_idx] = prev_entry.acc.bucket[p_idx];
+                    cur_entry.acc.mirror_h[p_idx] = prev_entry.acc.mirror_h[p_idx];
+                } else {
+                    cur_entry.acc.apply_non_king_delta_perspective(
+                        &prev_entry.acc,
+                        persp,
+                        d.moved,
+                        d.from,
+                        d.to,
+                        d.captured,
+                        w,
+                    );
+                }
+                cur_entry.computed[p_idx] = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn evaluate_pos(&mut self, pos: &Position, ply: usize) -> i32 {
         if let Some(w) = self.active_nnue {
-            HceEvaluator::evaluate_pure_nnue_acc(pos, &self.acc_stack[ply], w)
+            self.ensure_nnue_computed(pos, ply, w);
+            HceEvaluator::evaluate_pure_nnue_acc(pos, &self.acc_stack[ply].acc, w)
         } else {
             self.evaluator.evaluate_hybrid(pos, false, None)
         }
@@ -962,7 +1058,7 @@ impl<'a> SearchWorker<'a> {
             self.prev_moves[0] = Some((moved_piece.index(), mv.to_sq().index()));
 
             let undo = pos.make_move(mv);
-            self.push_nnue_move(0, pos, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
+            self.push_nnue_move(0, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
             let score = if searched == 0 {
                 -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true)
             } else {
@@ -1294,14 +1390,7 @@ impl<'a> SearchWorker<'a> {
 
             legal_count += 1;
             self.prev_moves[ply] = Some((moved_piece.index(), mv.to_sq().index()));
-            self.push_nnue_move(
-                ply,
-                pos,
-                moved_piece,
-                mv.from_sq(),
-                mv.to_sq(),
-                undo.captured,
-            );
+            self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
             let new_depth = depth - 1 + extension;
 
             let score = if legal_count == 1 {
@@ -1544,14 +1633,7 @@ impl<'a> SearchWorker<'a> {
                 continue;
             }
             legal_count += 1;
-            self.push_nnue_move(
-                ply,
-                pos,
-                moved_piece,
-                mv.from_sq(),
-                mv.to_sq(),
-                undo.captured,
-            );
+            self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
 
             let score = -self.qsearch(pos, -beta, -alpha, ply + 1, pv_node);
             pos.unmake_move(mv, undo);
@@ -1621,5 +1703,102 @@ mod tests {
         );
         assert!(!outcome.bestmove.is_none());
         assert!(outcome.nodes > 0);
+    }
+
+    #[test]
+    fn lazy_accumulator_matches_refresh_across_null_capture_and_king_moves() {
+        let w = NnueWeights::new_deterministic_test();
+        let mut pos = Position::from_fen("3ak4/9/2p6/9/9/4P4/9/2R6/9/4K4 w - - 0 1").unwrap();
+        let tt = TranspositionTable::new(1);
+        let mut heuristics = SearchHeuristics::new();
+        let evaluator = HceEvaluator;
+        let tm = TimeManager::new_with_ponder(
+            &SearchLimits {
+                depth: Some(1),
+                ..SearchLimits::default()
+            },
+            pos.side,
+            1,
+            None,
+        );
+        let stop = AtomicBool::new(false);
+
+        let mut worker = SearchWorker {
+            tt: &tt,
+            heuristics: &mut heuristics,
+            evaluator: &evaluator,
+            active_nnue: Some(&w),
+            acc_stack: init_acc_stack(&pos, Some(&w)),
+            contempt: 0,
+            tm: &tm,
+            stop_flag: &stop,
+            helper_stop: None,
+            shared_nodes: None,
+            unflushed_nodes: 0,
+            root_depth: 1,
+            pv: PvTable::new(),
+            nodes: 0,
+            seldepth: 0,
+            aborted: false,
+            allow_abort: false,
+            prev_moves: [None; MAX_PLY],
+            eval_stack: [EVAL_NONE_I32; MAX_PLY],
+            excluded_move: [Move::NONE; MAX_PLY],
+        };
+
+        // Ply 0 -> 1 (capture), 1 -> 2 (Black King cross mirror), 2 -> 3 (null), 3 -> 4 (Red King cross)
+        let uci_moves = ["c2c7", "e9f9", "null", "e0d0", "f9f8", "d0d1"];
+        let mut undos: Vec<(Option<Move>, crate::position::UndoInfo)> = Vec::new();
+        for (ply, &m_str) in uci_moves.iter().enumerate() {
+            if m_str == "null" {
+                let undo = pos.make_null_move();
+                worker.push_nnue_null(ply);
+                undos.push((None, undo));
+            } else {
+                let parsed = Move::from_uci(m_str).unwrap();
+                let moved = pos.piece_at(parsed.from_sq()).unwrap();
+                let undo = pos.make_move(Move::new(
+                    parsed.from_sq(),
+                    parsed.to_sq(),
+                    pos.piece_at(parsed.to_sq()).is_some(),
+                ));
+                worker.push_nnue_move(ply, moved, parsed.from_sq(), parsed.to_sq(), undo.captured);
+                undos.push((
+                    Some(Move::new(parsed.from_sq(), parsed.to_sq(), false)),
+                    undo,
+                ));
+            }
+        }
+
+        // Skip evaluating plies 1..=5, evaluate lazily directly at ply 6 and assert bit-exact match
+        let ply = uci_moves.len();
+        worker.ensure_nnue_computed(&pos, ply, &w);
+        let mut fresh = NnueAccumulator::zeroed();
+        fresh.refresh(&pos, &w);
+        assert_eq!(worker.acc_stack[ply].acc, fresh);
+        assert_eq!(worker.evaluate_pos(&pos, ply), w.evaluate_position(&pos));
+
+        // Unwind to ply 2 (before null/king moves) and branch cleanly with a quiet move
+        while undos.len() > 2 {
+            let (mv_opt, undo) = undos.pop().unwrap();
+            match mv_opt {
+                Some(mv) => pos.unmake_move(mv, undo),
+                None => pos.unmake_null_move(undo),
+            }
+        }
+        let branch_mv = Move::from_uci("c7d7").unwrap();
+        let moved = pos.piece_at(branch_mv.from_sq()).unwrap();
+        let undo = pos.make_move(branch_mv);
+        worker.push_nnue_move(
+            2,
+            moved,
+            branch_mv.from_sq(),
+            branch_mv.to_sq(),
+            undo.captured,
+        );
+        worker.ensure_nnue_computed(&pos, 3, &w);
+        fresh.refresh(&pos, &w);
+        assert_eq!(worker.acc_stack[3].acc, fresh);
+        pos.unmake_move(branch_mv, undo);
     }
 }
