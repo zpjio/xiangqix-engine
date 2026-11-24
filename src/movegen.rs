@@ -131,12 +131,8 @@ pub fn generate_legal(pos: &mut Position, out: &mut MoveList) {
     let mut pseudo = MoveList::new();
     generate_pseudo_legal(pos, &mut pseudo, false);
     out.clear();
-    let us = pos.side;
     for &mv in pseudo.as_slice() {
-        let undo = pos.make_move(mv);
-        let legal = !pos.is_in_check(us);
-        pos.unmake_move(mv, undo);
-        if legal {
+        if pos.is_legal_pseudo_move(mv) {
             out.push(mv);
         }
     }
@@ -148,25 +144,21 @@ pub fn perft(pos: &mut Position, depth: u32) -> u64 {
     }
     let mut pseudo = MoveList::new();
     generate_pseudo_legal(pos, &mut pseudo, false);
-    let us = pos.side;
     if depth == 1 {
         let mut count = 0u64;
         for &mv in pseudo.as_slice() {
-            let undo = pos.make_move(mv);
-            if !pos.is_in_check(us) {
+            if pos.is_legal_pseudo_move(mv) {
                 count += 1;
             }
-            pos.unmake_move(mv, undo);
         }
         return count;
     }
     let mut nodes = 0u64;
     for &mv in pseudo.as_slice() {
-        let undo = pos.make_move(mv);
-        if !pos.is_in_check(us) {
+        if let Some(undo) = pos.try_make_move(mv) {
             nodes += perft(pos, depth - 1);
+            pos.unmake_move(mv, undo);
         }
-        pos.unmake_move(mv, undo);
     }
     nodes
 }

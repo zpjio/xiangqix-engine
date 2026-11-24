@@ -35,7 +35,7 @@ fn print_help() {
     println!("  xiangqix-engine perft [depth]");
     println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--games N] [--movetime MS | --nodes N] [--threads T] [--concurrency C]");
-    println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--out <file>]");
+    println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--evalfile <net.xqnn>] [--out <file>]");
     println!("  xiangqix-engine tune --data <file> [--epochs N]");
     println!("  xiangqix-engine tune-nnue --data <file> [--epochs N] [--out <net.xqnn>]");
 }
@@ -151,7 +151,7 @@ fn main() -> ExitCode {
                     .unwrap_or(80);
                 MatchLimit::MovetimeMs(ms)
             };
-            run_sprt(SprtConfig {
+            if let Err(e) = run_sprt(SprtConfig {
                 engine1: &engine1,
                 engine2: &engine2,
                 evalfile1: evalfile1.as_deref(),
@@ -160,9 +160,13 @@ fn main() -> ExitCode {
                 limit,
                 threads,
                 concurrency,
-            });
+            }) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
         }
         Some("datagen") => {
+            let evalfile = parse_flag(&args[1..], "--evalfile");
             let games = parse_flag(&args, "--games")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(100);
@@ -173,7 +177,10 @@ fn main() -> ExitCode {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(4);
             let out = parse_flag(&args, "--out").unwrap_or_else(|| "datagen.epd".to_string());
-            run_datagen(games, nodes, concurrency, &out);
+            if let Err(e) = run_datagen(games, nodes, concurrency, &out, evalfile.as_deref()) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
         }
         Some("tune") => {
             let Some(data) = parse_flag(&args, "--data") else {

@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 use std::thread;
 
 use crate::book::{OpeningBook, DEFAULT_BOOK};
-use crate::eval::{HceEvaluator, NnueAccumulator, NnueWeights};
+use crate::eval::{FinnyTable, HceEvaluator, NnueAccumulator, NnueWeights};
 use crate::movegen::{generate_legal, generate_pseudo_legal, MoveList, MAX_MOVES};
 use crate::position::{Position, RepetitionKind};
 use crate::search::ordering::{pick_next, score_captures, score_moves, SearchHeuristics};
@@ -154,7 +154,6 @@ pub struct SearchEngine {
     tt: TranspositionTable,
     heuristics: SearchHeuristics,
     helper_heuristics: Vec<SearchHeuristics>,
-    evaluator: HceEvaluator,
     custom_nnue: Option<Arc<NnueWeights>>,
     custom_book: Option<Arc<OpeningBook>>,
     book_nonce: u64,
@@ -200,9 +199,10 @@ impl LazyAccEntry {
 struct SearchWorker<'a> {
     tt: &'a TranspositionTable,
     heuristics: &'a mut SearchHeuristics,
-    evaluator: &'a HceEvaluator,
     active_nnue: Option<&'a NnueWeights>,
     acc_stack: Vec<LazyAccEntry>,
+    finny: Option<Box<FinnyTable>>,
+    lmr: &'static [[i32; 64]; 64],
     contempt: i32,
     tm: &'a TimeManager,
     stop_flag: &'a AtomicBool,
@@ -227,12 +227,23 @@ impl SearchEngine {
             tt,
             heuristics: SearchHeuristics::new(),
             helper_heuristics: Vec::new(),
-            evaluator: HceEvaluator,
             custom_nnue: None,
             custom_book: None,
             book_nonce: 0,
             config,
         }
+    }
+
+    #[inline]
+    pub fn active_nnue(&self) -> Option<&NnueWeights> {
+        self.config
+            .use_nnue
+            .then_some(self.custom_nnue.as_deref())
+            .flatten()
+    }
+
+    pub fn set_nnue_weights(&mut self, weights: Option<Arc<NnueWeights>>) {
+        self.custom_nnue = weights;
     }
 
     pub fn load_nnue_file(&mut self, path: &str) -> Result<(), String> {
@@ -261,14 +272,12 @@ impl SearchEngine {
     /// Pure NNUE (`EvalFile`) or HCE + endgame fallback configuration.
     #[inline]
     pub fn evaluate_position(&self, pos: &Position) -> i32 {
-        self.evaluator
-            .evaluate_hybrid(pos, self.config.use_nnue, self.custom_nnue.as_deref())
+        HceEvaluator::evaluate_position(pos, self.active_nnue())
     }
 
     /// Formats a diagnostic evaluation summary using the engine's active NNUE/HCE configuration.
     pub fn explain_position(&self, pos: &Position) -> String {
-        self.evaluator
-            .explain_with_nnue(pos, self.config.use_nnue, self.custom_nnue.as_deref())
+        HceEvaluator::explain_position(pos, self.active_nnue())
     }
 
     pub fn set_hash_mb(&mut self, hash_mb: usize) {
@@ -354,11 +363,7 @@ impl SearchEngine {
             };
             if let Some(bm) = book.probe(pos, variety_seed) {
                 if root_moves.as_slice().iter().any(|m| m.same_coords(bm)) {
-                    let score_cp = self.evaluator.evaluate_hybrid(
-                        pos,
-                        self.config.use_nnue,
-                        self.custom_nnue.as_deref(),
-                    );
+                    let score_cp = self.evaluate_position(pos);
                     let line = SearchLine {
                         multipv: 1,
                         depth: 1,
@@ -415,8 +420,7 @@ impl SearchEngine {
             );
         }
 
-        let tm =
-            TimeManager::new_with_ponder(&eff_limits, work_pos.side, default_depth, ponder_flag);
+        let tm = TimeManager::new(&eff_limits, work_pos.side, default_depth, ponder_flag);
         let req_multipv = self.config.multipv.clamp(1, 10) as usize;
         let active_pvs = if skill < 20 && req_multipv == 1 {
             root_moves.len.min(4)
@@ -425,12 +429,11 @@ impl SearchEngine {
         };
 
         let tt_ref = &self.tt;
-        let eval_ref = &self.evaluator;
-        let active_nnue = if self.config.use_nnue {
-            self.custom_nnue.as_deref()
-        } else {
-            None
-        };
+        let active_nnue = self
+            .config
+            .use_nnue
+            .then_some(self.custom_nnue.as_deref())
+            .flatten();
         let contempt = self.config.contempt.clamp(-100, 100);
         let root_phase = work_pos.phase;
         let main_heur = &mut self.heuristics;
@@ -453,15 +456,16 @@ impl SearchEngine {
                 let stop_ref = stop_flag.as_ref();
                 let hs_ref = &helper_stop;
                 let sn_ref = &shared_nodes;
-                let h_acc_stack = init_acc_stack(&h_pos, active_nnue);
+                let (h_acc_stack, h_finny) = init_acc_stack(&h_pos, active_nnue);
 
                 handles.push(scope.spawn(move || {
                     let mut worker = SearchWorker {
                         tt: tt_ref,
                         heuristics: h_heur,
-                        evaluator: eval_ref,
                         active_nnue,
                         acc_stack: h_acc_stack,
+                        finny: h_finny,
+                        lmr: &LMR_TABLE,
                         contempt,
                         tm: tm_ref,
                         stop_flag: stop_ref,
@@ -483,13 +487,14 @@ impl SearchEngine {
                 }));
             }
 
-            let acc_stack = init_acc_stack(&work_pos, active_nnue);
+            let (acc_stack, finny) = init_acc_stack(&work_pos, active_nnue);
             let mut worker = SearchWorker {
                 tt: tt_ref,
                 heuristics: main_heur,
-                evaluator: eval_ref,
                 active_nnue,
                 acc_stack,
+                finny,
+                lmr: &LMR_TABLE,
                 contempt,
                 tm: &tm,
                 stop_flag: stop_flag.as_ref(),
@@ -787,14 +792,23 @@ fn pick_skill_line(lines: &[SearchLine], skill: u8, seed: u64) -> &SearchLine {
     &lines[best_idx]
 }
 
-fn init_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>) -> Vec<LazyAccEntry> {
+fn init_acc_stack(
+    pos: &Position,
+    active_nnue: Option<&NnueWeights>,
+) -> (Vec<LazyAccEntry>, Option<Box<FinnyTable>>) {
     if let Some(w) = active_nnue {
         let mut stack = vec![LazyAccEntry::empty(); MAX_PLY + 2];
-        stack[0].acc.refresh(pos, w);
+        let mut finny = Box::new(FinnyTable::new());
+        stack[0]
+            .acc
+            .refresh_perspective_cached(pos, Color::Red, w, &mut finny);
+        stack[0]
+            .acc
+            .refresh_perspective_cached(pos, Color::Black, w, &mut finny);
         stack[0].computed = [true, true];
-        stack
+        (stack, Some(finny))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     }
 }
 
@@ -850,7 +864,13 @@ impl<'a> SearchWorker<'a> {
             }
 
             if need_refresh || !self.acc_stack[base].computed[p_idx] {
-                self.acc_stack[ply].acc.refresh_perspective(pos, persp, w);
+                if let Some(finny) = self.finny.as_deref_mut() {
+                    self.acc_stack[ply]
+                        .acc
+                        .refresh_perspective_cached(pos, persp, w, finny);
+                } else {
+                    self.acc_stack[ply].acc.refresh_perspective(pos, persp, w);
+                }
                 self.acc_stack[ply].computed[p_idx] = true;
                 continue;
             }
@@ -886,7 +906,7 @@ impl<'a> SearchWorker<'a> {
             self.ensure_nnue_computed(pos, ply, w);
             HceEvaluator::evaluate_pure_nnue_acc(pos, &self.acc_stack[ply].acc, w)
         } else {
-            self.evaluator.evaluate_hybrid(pos, false, None)
+            HceEvaluator::evaluate_hce(pos)
         }
     }
 
@@ -935,14 +955,23 @@ impl<'a> SearchWorker<'a> {
         if !self.allow_abort {
             return false;
         }
+        let has_node_limit = self.tm.has_node_limit();
+        if !has_node_limit && (self.nodes & 255) != 0 {
+            return false;
+        }
         if let Some(hs) = self.helper_stop {
             if hs.load(Ordering::Relaxed) {
                 return true;
             }
         }
-        let stop =
-            self.tm
-                .should_stop_hard(self.nodes, self.effective_total_nodes(), self.stop_flag);
+        let total_nodes = if has_node_limit {
+            self.effective_total_nodes()
+        } else {
+            0
+        };
+        let stop = self
+            .tm
+            .should_stop_hard(self.nodes, total_nodes, self.stop_flag);
         if stop {
             if let Some(hs) = self.helper_stop {
                 hs.store(true, Ordering::Relaxed);
@@ -958,7 +987,7 @@ impl<'a> SearchWorker<'a> {
             if self.should_abort() {
                 break;
             }
-            if depth >= 3 && (depth as usize + tid).is_multiple_of(2) {
+            if depth >= 3 && (depth as usize + tid).is_multiple_of(4) {
                 continue;
             }
             self.root_depth = depth as usize;
@@ -1089,16 +1118,16 @@ impl<'a> SearchWorker<'a> {
         }
 
         if excluded.is_empty() && !best_move.is_none() {
-            let bound = if best_score >= beta {
-                Bound::Lower
+            let (bound, stored_mv) = if best_score >= beta {
+                (Bound::Lower, best_move)
             } else if best_score > orig_alpha {
-                Bound::Exact
+                (Bound::Exact, best_move)
             } else {
-                Bound::Upper
+                (Bound::Upper, Move::NONE)
             };
             let se = self.evaluate_pos(pos, 0);
             self.tt
-                .store(pos.hash, best_move, best_score, se, depth as u8, bound, 0);
+                .store(pos.hash, stored_mv, best_score, se, depth as u8, bound, 0);
         }
 
         (best_move, best_score)
@@ -1197,21 +1226,35 @@ impl<'a> SearchWorker<'a> {
         let tt_eval = tt_hit
             .map(|h| h.static_eval as i32)
             .unwrap_or(EVAL_NONE_I32);
-        let static_eval = if in_check {
+        let raw_static_eval = if in_check {
             EVAL_NONE_I32
         } else if tt_eval != EVAL_NONE_I32 {
             tt_eval
         } else {
             self.evaluate_pos(pos, ply)
         };
-        self.eval_stack[ply] = static_eval;
+        self.eval_stack[ply] = raw_static_eval;
+
+        let mut eval = raw_static_eval;
+        if !in_check {
+            if let Some(hit) = tt_hit {
+                if hit.score.abs() < PERPETUAL_PENALTY {
+                    match hit.bound {
+                        Bound::Exact => eval = hit.score,
+                        Bound::Lower if hit.score > eval => eval = hit.score,
+                        Bound::Upper if hit.score < eval => eval = hit.score,
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         let improving = if in_check {
             false
         } else if ply >= 2 && self.eval_stack[ply - 2] != EVAL_NONE_I32 {
-            static_eval > self.eval_stack[ply - 2]
+            raw_static_eval > self.eval_stack[ply - 2]
         } else if ply >= 4 && self.eval_stack[ply - 4] != EVAL_NONE_I32 {
-            static_eval > self.eval_stack[ply - 4]
+            raw_static_eval > self.eval_stack[ply - 4]
         } else {
             false
         };
@@ -1225,8 +1268,8 @@ impl<'a> SearchWorker<'a> {
             && (depth >= 2 || pos.has_attacking_material(pos.side))
         {
             let margin = 105 * depth - 35 * i32::from(improving);
-            if static_eval - margin >= beta {
-                return static_eval;
+            if eval - margin >= beta {
+                return eval;
             }
         }
 
@@ -1236,7 +1279,7 @@ impl<'a> SearchWorker<'a> {
             && singular_excluded.is_none()
             && depth <= 3
             && alpha.abs() < MATE_THRESHOLD
-            && static_eval + 220 * depth <= alpha
+            && eval + 220 * depth <= alpha
         {
             let q = self.qsearch(pos, alpha, alpha + 1, ply, false);
             if self.aborted {
@@ -1253,11 +1296,11 @@ impl<'a> SearchWorker<'a> {
             && !null_moved
             && singular_excluded.is_none()
             && depth >= 3
-            && static_eval >= beta
+            && eval >= beta
             && beta.abs() < MATE_THRESHOLD
             && pos.has_attacking_material(pos.side)
         {
-            let r = 2 + depth / 3 + ((static_eval - beta) / 220).clamp(0, 2);
+            let r = 2 + depth / 3 + ((eval - beta) / 220).clamp(0, 2);
             let null_undo = pos.make_null_move();
             self.push_nnue_null(ply);
             self.prev_moves[ply] = None;
@@ -1299,7 +1342,6 @@ impl<'a> SearchWorker<'a> {
             prev_info,
         );
 
-        let us = pos.side;
         let orig_alpha = alpha;
         let mut best_score = -INF_SCORE;
         let mut best_move = Move::NONE;
@@ -1335,26 +1377,24 @@ impl<'a> SearchWorker<'a> {
                         && (quiet_len as i32) >= (3 + depth * depth) / (2 - i32::from(improving));
                     let fp = depth <= 6
                         && alpha.abs() < MATE_THRESHOLD
-                        && static_eval + 110 + 95 * depth <= alpha;
+                        && eval + 110 + 95 * depth <= alpha;
                     prune_move = lmp || fp || (depth <= 4 && !see_ge(pos, mv, -35 * depth * depth));
                 }
             }
 
-            let mut undo = pos.make_move(mv);
-            if pos.is_in_check(us) {
-                pos.unmake_move(mv, undo);
+            if prune_move && !pos.is_legal_and_gives_check(mv) {
                 continue;
             }
-
-            let gives_check = if is_cap {
-                prune_move && pos.is_in_check(pos.side)
+            let Some(mut undo) = pos.try_make_move(mv) else {
+                continue;
+            };
+            let gives_check = if prune_move {
+                true
+            } else if is_cap {
+                false
             } else {
                 pos.last_move_gave_check()
             };
-            if prune_move && !gives_check {
-                pos.unmake_move(mv, undo);
-                continue;
-            }
 
             // Singular Extension verification for TT move at deep nodes
             let mut extension = 0i32;
@@ -1398,7 +1438,7 @@ impl<'a> SearchWorker<'a> {
             } else {
                 let mut reduction = 0;
                 if depth >= 3 && legal_count > 2 && !in_check && !is_cap && !gives_check {
-                    reduction = LMR_TABLE[depth.min(63) as usize][legal_count.min(63)];
+                    reduction = self.lmr[depth.min(63) as usize][legal_count.min(63)];
                     if pv_node {
                         reduction -= 1;
                     }
@@ -1409,7 +1449,7 @@ impl<'a> SearchWorker<'a> {
                         reduction -= 1;
                     }
                     let hist = self.heuristics.history[moved_piece.index()][mv.to_sq().index()];
-                    reduction -= (hist / 12_000).clamp(-2, 2);
+                    reduction -= (hist / 8_192).clamp(-2, 2);
                     reduction = reduction.clamp(0, (new_depth - 1).max(0));
                 }
 
@@ -1456,7 +1496,7 @@ impl<'a> SearchWorker<'a> {
                         self.pv.update(ply, mv);
                     }
                     if score >= beta {
-                        let bonus = depth * depth;
+                        let bonus = (16 * depth * depth).min(4096);
                         if let Some(vk) = victim_kind {
                             self.heuristics.update_capture_history(
                                 moved_piece.index(),
@@ -1466,8 +1506,7 @@ impl<'a> SearchWorker<'a> {
                             );
                             for &(cp, cto, cvk) in caps_tried.iter().take(cap_len.saturating_sub(1))
                             {
-                                self.heuristics
-                                    .update_capture_history(cp, cto, cvk, -bonus / 2);
+                                self.heuristics.update_capture_history(cp, cto, cvk, -bonus);
                             }
                         } else {
                             self.heuristics.record_killer(ply, mv);
@@ -1480,7 +1519,7 @@ impl<'a> SearchWorker<'a> {
                                 self.heuristics.update_history(
                                     quiet_pieces[q],
                                     quiet_tried[q].to_sq().index(),
-                                    -bonus / 2,
+                                    -bonus,
                                 );
                             }
                             if let Some((pp, pt)) = prev_info {
@@ -1502,18 +1541,18 @@ impl<'a> SearchWorker<'a> {
         }
 
         if singular_excluded.is_none() {
-            let bound = if best_score >= beta {
-                Bound::Lower
+            let (bound, stored_mv) = if best_score >= beta {
+                (Bound::Lower, best_move)
             } else if best_score > orig_alpha {
-                Bound::Exact
+                (Bound::Exact, best_move)
             } else {
-                Bound::Upper
+                (Bound::Upper, Move::NONE)
             };
             self.tt.store(
                 pos.hash,
-                best_move,
+                stored_mv,
                 best_score,
-                static_eval,
+                raw_static_eval,
                 depth as u8,
                 bound,
                 ply,
@@ -1583,6 +1622,9 @@ impl<'a> SearchWorker<'a> {
         let stand_pat = if in_check {
             EVAL_NONE_I32
         } else {
+            if pos.bb_colors[pos.side.index()].count() <= 5 && !pos.has_any_legal_move() {
+                return -MATE_SCORE + ply as i32;
+            }
             let tt_eval = tt_hit
                 .map(|h| h.static_eval as i32)
                 .unwrap_or(EVAL_NONE_I32);
@@ -1605,7 +1647,6 @@ impl<'a> SearchWorker<'a> {
         let mut scores = [0i32; MAX_MOVES];
         score_captures(pos, &moves, &mut scores, tt_move, self.heuristics);
 
-        let us = pos.side;
         let mut best_score = if in_check { -INF_SCORE } else { stand_pat };
         let mut best_move = Move::NONE;
         let mut legal_count = 0usize;
@@ -1614,7 +1655,7 @@ impl<'a> SearchWorker<'a> {
             pick_next(&mut moves, &mut scores, i);
             let mv = moves.moves[i];
 
-            if !in_check {
+            if !in_check && mv != tt_move {
                 if let Some(victim) = pos.piece_at(mv.to_sq()) {
                     let delta = piece_see_value(victim.kind()) + 180;
                     if stand_pat + delta < alpha {
@@ -1627,11 +1668,9 @@ impl<'a> SearchWorker<'a> {
             }
 
             let moved_piece = pos.piece_at(mv.from_sq()).expect("qsearch moved piece");
-            let undo = pos.make_move(mv);
-            if pos.is_in_check(us) {
-                pos.unmake_move(mv, undo);
+            let Some(undo) = pos.try_make_move(mv) else {
                 continue;
-            }
+            };
             legal_count += 1;
             self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
 
@@ -1658,13 +1697,13 @@ impl<'a> SearchWorker<'a> {
         if in_check && legal_count == 0 {
             return -MATE_SCORE + ply as i32;
         }
-        let bound = if best_score > orig_alpha {
-            Bound::Exact
+        let (bound, stored_mv) = if best_score > orig_alpha {
+            (Bound::Exact, best_move)
         } else {
-            Bound::Upper
+            (Bound::Upper, Move::NONE)
         };
         self.tt
-            .store(pos.hash, best_move, best_score, stand_pat, 0, bound, ply);
+            .store(pos.hash, stored_mv, best_score, stand_pat, 0, bound, ply);
         best_score
     }
 }
@@ -1711,8 +1750,7 @@ mod tests {
         let mut pos = Position::from_fen("3ak4/9/2p6/9/9/4P4/9/2R6/9/4K4 w - - 0 1").unwrap();
         let tt = TranspositionTable::new(1);
         let mut heuristics = SearchHeuristics::new();
-        let evaluator = HceEvaluator;
-        let tm = TimeManager::new_with_ponder(
+        let tm = TimeManager::new(
             &SearchLimits {
                 depth: Some(1),
                 ..SearchLimits::default()
@@ -1722,13 +1760,15 @@ mod tests {
             None,
         );
         let stop = AtomicBool::new(false);
+        let (acc_stack, finny) = init_acc_stack(&pos, Some(&w));
 
         let mut worker = SearchWorker {
             tt: &tt,
             heuristics: &mut heuristics,
-            evaluator: &evaluator,
             active_nnue: Some(&w),
-            acc_stack: init_acc_stack(&pos, Some(&w)),
+            acc_stack,
+            finny,
+            lmr: &LMR_TABLE,
             contempt: 0,
             tm: &tm,
             stop_flag: &stop,

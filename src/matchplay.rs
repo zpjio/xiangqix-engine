@@ -36,48 +36,68 @@ struct UciSubprocess {
 }
 
 impl UciSubprocess {
-    fn spawn(path: &str, threads: usize, evalfile: Option<&str>) -> Self {
+    fn spawn(path: &str, threads: usize, evalfile: Option<&str>) -> Result<Self, String> {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap_or_else(|e| panic!("failed to spawn UCI binary '{path}': {e}"));
-        let stdin = child.stdin.take().expect("uci stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("uci stdout"));
+            .map_err(|e| format!("failed to spawn UCI binary '{path}': {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("missing stdin pipe for '{path}'"))?;
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("missing stdout pipe for '{path}'"))?,
+        );
         let mut proc = Self {
             child,
             stdin,
             stdout,
         };
-        proc.send("uci");
-        proc.wait_for("uciok");
-        proc.send("setoption name Hash value 32");
-        proc.send(&format!(
-            "setoption name Threads value {}",
-            threads.clamp(1, 16)
-        ));
+        if !proc.send("uci") || !proc.wait_for("uciok") {
+            return Err(format!("UCI handshake failed for '{path}'"));
+        }
+        if !proc.send("setoption name Hash value 32")
+            || !proc.send(&format!(
+                "setoption name Threads value {}",
+                threads.clamp(1, 64)
+            ))
+        {
+            return Err(format!("failed sending options to '{path}'"));
+        }
         if let Some(ef) = evalfile {
             if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") {
-                proc.send("setoption name Use NNUE value false");
+                if !proc.send("setoption name Use NNUE value false") {
+                    return Err(format!("failed disabling NNUE on '{path}'"));
+                }
             } else if ef.eq_ignore_ascii_case("<internal>") {
-                proc.send("setoption name Use NNUE value true");
-                proc.send("setoption name EvalFile value <internal>");
+                if !proc.send("setoption name Use NNUE value true")
+                    || !proc.send("setoption name EvalFile value <internal>")
+                {
+                    return Err(format!("failed resetting EvalFile on '{path}'"));
+                }
             } else {
-                assert!(
-                    std::path::Path::new(ef).exists(),
-                    "evalfile not found: '{ef}'"
-                );
+                if !std::path::Path::new(ef).exists() {
+                    return Err(format!("evalfile not found: '{ef}'"));
+                }
                 let resolved = std::fs::canonicalize(ef)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| ef.to_string());
-                proc.send("setoption name Use NNUE value true");
-                proc.send(&format!("setoption name EvalFile value {resolved}"));
+                if !proc.send("setoption name Use NNUE value true")
+                    || !proc.send(&format!("setoption name EvalFile value {resolved}"))
+                {
+                    return Err(format!("failed setting EvalFile on '{path}'"));
+                }
             }
         }
-        proc.send("isready");
-        proc.wait_for("readyok");
-        proc
+        if !proc.send("isready") || !proc.wait_for("readyok") {
+            return Err(format!("engine '{path}' did not respond with readyok"));
+        }
+        Ok(proc)
     }
 
     fn send(&mut self, cmd: &str) -> bool {
@@ -261,7 +281,7 @@ fn erf_approx(x: f64) -> f64 {
     sign * y
 }
 
-pub fn run_sprt(cfg: SprtConfig<'_>) {
+pub fn run_sprt(cfg: SprtConfig<'_>) -> Result<(), String> {
     let pairs = (cfg.games / 2).max(1);
     let workers = cfg.concurrency.clamp(1, 16).min(pairs);
     let next_pair = AtomicUsize::new(0);
@@ -271,13 +291,14 @@ pub fn run_sprt(cfg: SprtConfig<'_>) {
     let w1 = AtomicUsize::new(0);
     let d_all = AtomicUsize::new(0);
     let l1 = AtomicUsize::new(0);
+    let mut first_err: Option<String> = None;
 
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut p1 = UciSubprocess::spawn(cfg.engine1, cfg.threads, cfg.evalfile1);
-                let mut p2 = UciSubprocess::spawn(cfg.engine2, cfg.threads, cfg.evalfile2);
+            handles.push(scope.spawn(|| -> Result<(), String> {
+                let mut p1 = UciSubprocess::spawn(cfg.engine1, cfg.threads, cfg.evalfile1)?;
+                let mut p2 = UciSubprocess::spawn(cfg.engine2, cfg.threads, cfg.evalfile2)?;
 
                 loop {
                     let pair_idx = next_pair.fetch_add(1, Ordering::Relaxed);
@@ -309,12 +330,29 @@ pub fn run_sprt(cfg: SprtConfig<'_>) {
                         guard[bucket.min(4)] += 1;
                     }
                 }
+                Ok(())
             }));
         }
         for h in handles {
-            let _ = h.join();
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("sprt worker thread panicked".to_string());
+                    }
+                }
+            }
         }
     });
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
 
     let wins = w1.load(Ordering::Relaxed);
     let draws = d_all.load(Ordering::Relaxed);
@@ -347,11 +385,11 @@ pub fn run_sprt(cfg: SprtConfig<'_>) {
         0.5 * ((-400.0 * ((1.0 / hi_mu) - 1.0).log10()) - (-400.0 * ((1.0 / lo_mu) - 1.0).log10()));
     let los = 0.5 * (1.0 + erf_approx((mu - 0.5) / (sigma * std::f64::consts::SQRT_2))) * 100.0;
 
-    // Trivial SPRT LLR under pentanomial normal approximation (H0: 0 Elo, H1: +20 Elo)
+    // SPRT LLR under pentanomial normal approximation (H0: 0 Elo, H1: +20 Elo)
     let elo_to_s = |e: f64| 1.0 / (1.0 + 10.0f64.powf(-e / 400.0));
     let s0 = elo_to_s(0.0);
     let s1 = elo_to_s(20.0);
-    let llr = (mu - 0.5 * (s0 + s1)) * (s1 - s0) / (var / total_pairs).max(1e-6);
+    let llr = (mu - 0.5 * (s0 + s1)) * (s1 - s0) / (var.max(1e-4) / total_pairs);
 
     let label1 = match cfg.evalfile1 {
         Some(ef) => format!("{} ({ef})", cfg.engine1),
@@ -375,4 +413,5 @@ pub fn run_sprt(cfg: SprtConfig<'_>) {
     println!("Pentanomial pairs [LL, LD, WL/DD, WD, WW]: {:?}", pt);
     println!("Elo difference: {elo:+.1} +/- {elo_err:.1}, LOS: {los:.1} %");
     println!("SPRT (H0=0, H1=+20 Elo): LLR = {llr:+.2} [-2.94, 2.94]");
+    Ok(())
 }

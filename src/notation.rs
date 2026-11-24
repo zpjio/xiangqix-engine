@@ -236,7 +236,13 @@ pub fn parse_chinese_move(pos: &mut Position, notation: &str) -> Result<Move, St
             '前' => same_file.len() >= 2 && rank_idx == 0,
             '中' => same_file.len() >= 3 && rank_idx == 1,
             '后' | '後' => same_file.len() >= 2 && rank_idx + 1 == same_file.len(),
-            _ => false,
+            _ => {
+                same_file.len() >= 4
+                    && parse_line_or_step_num(chars[0]).is_some_and(|n| {
+                        let idx = (n as usize).saturating_sub(1);
+                        n >= 1 && (n as usize) <= same_file.len() && rank_idx == idx
+                    })
+            }
         };
 
         if prefix_match {
@@ -301,5 +307,19 @@ mod tests {
         let back_mv = parse_chinese_move(&mut double_rooks, "后车进二").unwrap();
         assert_eq!(back_mv.to_uci(), "a1a3");
         assert_eq!(move_to_chinese(&double_rooks, back_mv).unwrap(), "后车进二");
+
+        // Four Red Pawns on file e (`e8, e7, e6, e5`): roundtrip 前/二/三/后
+        let mut four_pawns =
+            Position::from_fen("3k5/4P4/4P4/4P4/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        for (uci, cn) in [
+            ("e8d8", "前兵平六"),
+            ("e7d7", "二兵平六"),
+            ("e6d6", "三兵平六"),
+            ("e5d5", "后兵平六"),
+        ] {
+            let parsed = parse_chinese_move(&mut four_pawns, cn).expect(cn);
+            assert_eq!(parsed.to_uci(), uci);
+            assert_eq!(move_to_chinese(&four_pawns, parsed).unwrap(), cn);
+        }
     }
 }

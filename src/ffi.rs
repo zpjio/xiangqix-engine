@@ -292,7 +292,13 @@ pub unsafe extern "C" fn xiangqix_engine_move_to_chinese(
     let Some(mv) = Move::from_uci(uci_str) else {
         return XQ_ERR_ILLEGAL_MOVE;
     };
-    let Ok(cn) = h.pos.move_to_chinese(mv) else {
+    let mut work = h.pos.clone();
+    let mut legal = crate::movegen::MoveList::new();
+    crate::movegen::generate_legal(&mut work, &mut legal);
+    let Some(&legal_mv) = legal.as_slice().iter().find(|m| m.same_coords(mv)) else {
+        return XQ_ERR_ILLEGAL_MOVE;
+    };
+    let Ok(cn) = h.pos.move_to_chinese(legal_mv) else {
         return XQ_ERR_ILLEGAL_MOVE;
     };
     let bytes = cn.as_bytes();
@@ -352,7 +358,7 @@ pub unsafe extern "C" fn xiangqix_engine_eval(handle: *const XiangqiEngineHandle
 
 /// Configures an engine option by name and value (`"Hash"`, `"Threads"`, `"MultiPV"`,
 /// `"Skill Level"`, `"Move Overhead"`, `"Use NNUE"`, `"EvalFile"`, `"OwnBook"`,
-/// `"BookFile"`, `"BookVariety"`, `"Contempt"`, `"Clear Hash"`).
+/// `"BookFile"`, `"BookVariety"`, `"Contempt"`, `"UCI_ShowWDL"`, `"Clear Hash"`).
 ///
 /// # Safety
 /// `handle`, `name_cstr`, and `value_cstr` must be valid non-null pointers.
@@ -422,6 +428,10 @@ pub unsafe extern "C" fn xiangqix_engine_set_option(
         },
         "contempt" => match val.parse::<i32>() {
             Ok(c) => h.engine.config.contempt = c.clamp(-100, 100),
+            Err(_) => return XQ_ERR_INVALID_OPTION,
+        },
+        "uci_showwdl" => match val.to_ascii_lowercase().parse::<bool>() {
+            Ok(flag) => h.engine.config.show_wdl = flag,
             Err(_) => return XQ_ERR_INVALID_OPTION,
         },
         "clear hash" | "clearhash" => h.engine.clear_hash(),
@@ -540,6 +550,24 @@ mod tests {
             );
             let uci_back = CStr::from_ptr(uci_buf.as_ptr()).to_str().unwrap();
             assert_eq!(uci_back, "h2e2");
+
+            // Illegal move formatting must return XQ_ERR_ILLEGAL_MOVE
+            assert_eq!(
+                xiangqix_engine_move_to_chinese(
+                    handle,
+                    bad_mv.as_ptr(),
+                    cn_buf.as_mut_ptr(),
+                    cn_buf.len()
+                ),
+                XQ_ERR_ILLEGAL_MOVE
+            );
+
+            let opt_name = CString::new("UCI_ShowWDL").unwrap();
+            let opt_val = CString::new("true").unwrap();
+            assert_eq!(
+                xiangqix_engine_set_option(handle, opt_name.as_ptr(), opt_val.as_ptr()),
+                XQ_OK
+            );
 
             let _eval_cp = xiangqix_engine_eval(handle);
             xiangqix_engine_destroy(handle);

@@ -8,10 +8,10 @@ use std::thread;
 use std::time::Instant;
 
 use crate::eval::hce::{
-    evaluate_features_with_params, extract_features, EvalFeatures, HceEvaluator, HceParams,
-    DEFAULT_PARAMS, NUM_HCE_FEATURES,
+    evaluate_features_with_params, extract_features, EvalFeatures, HceParams, DEFAULT_PARAMS,
+    NUM_HCE_FEATURES,
 };
-use crate::eval::Evaluator;
+use crate::eval::NnueWeights;
 use crate::movegen::{generate_legal, MoveList};
 use crate::position::{Position, RepetitionKind};
 use crate::search::see::see_ge;
@@ -70,7 +70,24 @@ pub fn generate_opening_position(seed: u64, plies: usize) -> Position {
     }
 }
 
-pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_path: &str) {
+pub fn run_datagen(
+    games: usize,
+    nodes_per_move: u64,
+    concurrency: usize,
+    out_path: &str,
+    evalfile: Option<&str>,
+) -> Result<(), String> {
+    let (use_nnue, shared_nnue) = match evalfile {
+        Some(ef) if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") => {
+            (false, None)
+        }
+        Some(ef) if !ef.trim().is_empty() && !ef.trim().eq_ignore_ascii_case("<internal>") => {
+            let weights = NnueWeights::load_from_file(ef.trim())?;
+            (true, Some(Arc::new(weights)))
+        }
+        _ => (true, None),
+    };
+
     let workers = concurrency.clamp(1, 32).min(games.max(1));
     let started = Instant::now();
     let next_game = AtomicUsize::new(0);
@@ -84,21 +101,28 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            handles.push(scope.spawn(|| {
+            let nnue_ref = shared_nnue.as_ref().map(Arc::clone);
+            let next_game = &next_game;
+            let red_wins = &red_wins;
+            let draws = &draws;
+            let black_wins = &black_wins;
+            let total_samples = &total_samples;
+            handles.push(scope.spawn(move || {
                 let mut engine = SearchEngine::new(SearchConfig {
                     hash_mb: 16,
                     threads: 1,
                     multipv: 1,
                     skill_level: 20,
                     move_overhead_ms: 0,
+                    use_nnue,
                     ..SearchConfig::default()
                 });
+                engine.set_nnue_weights(nnue_ref);
                 let stop = Arc::new(AtomicBool::new(false));
                 let limits = SearchLimits {
                     nodes: Some(nodes_per_move.clamp(500, 5_000_000)),
                     ..SearchLimits::default()
                 };
-                let evaluator = HceEvaluator;
                 let mut local_lines = Vec::new();
 
                 loop {
@@ -110,7 +134,7 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
                     let mut pos = generate_opening_position(100_003 + g_idx as u64, opening_plies);
                     engine.clear_hash();
 
-                    let mut candidates: Vec<String> = Vec::new();
+                    let mut candidates: Vec<(String, i32)> = Vec::new();
                     let mut high_score_streak = 0u32;
                     let mut last_sign = 0i8;
                     let mut red_score = 0.5f64;
@@ -145,8 +169,13 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
                             break;
                         }
                         let search_cp = out.lines.first().map(|l| l.score_cp).unwrap_or(0);
-                        let static_cp = evaluator.evaluate(&pos);
+                        let static_cp = engine.evaluate_position(&pos);
                         let in_check = pos.is_in_check(pos.side);
+                        let red_cp = if pos.side == Color::Red {
+                            search_cp
+                        } else {
+                            -search_cp
+                        };
 
                         if ply >= 6
                             && !in_check
@@ -154,14 +183,9 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
                             && (search_cp - static_cp).abs() <= 120
                             && search_cp.abs() < MATE_THRESHOLD - 500
                         {
-                            candidates.push(pos.to_fen());
+                            candidates.push((pos.to_fen(), red_cp));
                         }
 
-                        let red_cp = if pos.side == Color::Red {
-                            search_cp
-                        } else {
-                            -search_cp
-                        };
                         if red_cp.abs() >= 800 {
                             let s = if red_cp > 0 { 1i8 } else { -1i8 };
                             if s == last_sign {
@@ -198,8 +222,8 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
                         "0.5"
                     };
                     total_samples.fetch_add(candidates.len(), Ordering::Relaxed);
-                    for fen in candidates {
-                        local_lines.push(format!("{fen} | {tag}"));
+                    for (fen, red_cp) in candidates {
+                        local_lines.push(format!("{fen} | {red_cp} | {tag}"));
                     }
                 }
                 local_lines
@@ -210,26 +234,18 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
         }
     });
 
-    let file = match File::create(out_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("error: failed to create datagen output '{out_path}': {e}");
-            return;
-        }
-    };
+    let file = File::create(out_path)
+        .map_err(|e| format!("failed to create datagen output '{out_path}': {e}"))?;
     let mut writer = BufWriter::new(file);
     for chunk in per_thread_lines {
         for line in chunk {
-            if let Err(e) = writeln!(writer, "{line}") {
-                eprintln!("error: failed writing datagen sample: {e}");
-                return;
-            }
+            writeln!(writer, "{line}")
+                .map_err(|e| format!("failed writing datagen sample: {e}"))?;
         }
     }
-    if let Err(e) = writer.flush() {
-        eprintln!("error: failed flushing datagen output: {e}");
-        return;
-    }
+    writer
+        .flush()
+        .map_err(|e| format!("failed flushing datagen output: {e}"))?;
 
     println!(
         "datagen done: games={} samples={} W-D-L={}-{}-{} time={}ms out={}",
@@ -241,6 +257,7 @@ pub fn run_datagen(games: usize, nodes_per_move: u64, concurrency: usize, out_pa
         started.elapsed().as_millis(),
         out_path
     );
+    Ok(())
 }
 
 fn params_to_vec(p: &HceParams) -> [f64; WEIGHT_COUNT] {
@@ -311,6 +328,20 @@ fn calibrate_k(samples: &[(EvalFeatures, f64)], w: &[f64; WEIGHT_COUNT]) -> f64 
     (lo + hi) * 0.5
 }
 
+fn parse_texel_line(line: &str) -> Option<(Position, f64)> {
+    let mut cols = line.split('|').map(str::trim);
+    let fen_raw = cols.next()?;
+    let last_raw = cols.next_back()?;
+    let pos = Position::from_fen(fen_raw).ok()?;
+    let red_res = last_raw.parse::<f64>().ok()?;
+    let stm_res = if pos.side == Color::Red {
+        red_res
+    } else {
+        1.0 - red_res
+    };
+    Some((pos, stm_res))
+}
+
 pub fn run_texel_tune(data_path: &str, epochs: usize) {
     let file = match File::open(data_path) {
         Ok(f) => f,
@@ -327,19 +358,8 @@ pub fn run_texel_tune(data_path: &str, epochs: usize) {
         let Ok(line) = line_res else {
             continue;
         };
-        let Some((fen_raw, res_raw)) = line.split_once('|') else {
+        let Some((pos, stm_res)) = parse_texel_line(&line) else {
             continue;
-        };
-        let Ok(pos) = Position::from_fen(fen_raw.trim()) else {
-            continue;
-        };
-        let Ok(red_res) = res_raw.trim().parse::<f64>() else {
-            continue;
-        };
-        let stm_res = if pos.side == Color::Red {
-            red_res
-        } else {
-            1.0 - red_res
         };
         let feats = extract_features(&pos);
         if idx.is_multiple_of(5) {
@@ -429,4 +449,27 @@ pub fn run_texel_tune(data_path: &str, epochs: usize) {
     println!("  eg: {:?},", tuned.eg);
     println!("  tempo: {},", tuned.tempo);
     println!("}}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texel_parser_accepts_3col_distillation_and_2col_formats() {
+        let line_3col =
+            "rnbakabnr/9/4c4/p1c1p1p1p/2p4C1/9/P1P1P1P1P/5CN2/9/RNBAKAB1R b - - 9 5 | -64 | 1.0";
+        let (pos3, stm3) = parse_texel_line(line_3col).expect("3-col sample");
+        assert_eq!(pos3.side, Color::Black);
+        assert!((stm3 - 0.0).abs() < 1e-9);
+
+        let line_2col =
+            "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1 | 0.5";
+        let (pos2, stm2) = parse_texel_line(line_2col).expect("2-col sample");
+        assert_eq!(pos2.side, Color::Red);
+        assert!((stm2 - 0.5).abs() < 1e-9);
+
+        assert!(parse_texel_line("invalid_without_pipe").is_none());
+        assert!(parse_texel_line("bad_fen | 0 | 0.5").is_none());
+    }
 }

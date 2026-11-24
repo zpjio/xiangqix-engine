@@ -1,7 +1,5 @@
 //! Deterministic 64-bit Zobrist hashing for Xiangqi positions.
 
-use std::sync::LazyLock;
-
 use crate::types::{Piece, Square, NUM_PIECES, NUM_SQUARES};
 
 struct ZobristKeys {
@@ -17,21 +15,27 @@ const fn splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-static KEYS: LazyLock<ZobristKeys> = LazyLock::new(|| {
-    let mut seed = 0x5869_616e_6771_6958u64; // "XiangqiX"
-    let mut next = || {
-        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        splitmix64(seed)
-    };
-    let mut pieces = [[0u64; NUM_SQUARES]; NUM_PIECES];
-    for row in &mut pieces {
-        for cell in row.iter_mut() {
-            *cell = next();
+impl ZobristKeys {
+    const fn init() -> Self {
+        let mut seed = 0x5869_616e_6771_6958u64; // "XiangqiX"
+        let mut pieces = [[0u64; NUM_SQUARES]; NUM_PIECES];
+        let mut p = 0usize;
+        while p < NUM_PIECES {
+            let mut sq = 0usize;
+            while sq < NUM_SQUARES {
+                seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                pieces[p][sq] = splitmix64(seed);
+                sq += 1;
+            }
+            p += 1;
         }
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let side = splitmix64(seed);
+        Self { pieces, side }
     }
-    let side = next();
-    ZobristKeys { pieces, side }
-});
+}
+
+static KEYS: ZobristKeys = ZobristKeys::init();
 
 #[inline]
 pub fn piece_key(piece: Piece, sq: Square) -> u64 {

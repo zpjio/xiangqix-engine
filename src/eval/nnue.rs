@@ -1,13 +1,14 @@
 //! Clean-room 6-Bucket King-Bucketed Xiangqi HalfKA NNUE (`7560 -> 256x2 -> 8`)
 //! with SCReLU activation, `aarch64` NEON / `x86_64` AVX2 / scalar inference,
-//! `.xqnn` v3 (with v2 backward compatibility) serialization, and mini-batch AdamW CPU tuner.
+//! `.xqnn` v1 serialization, Finny Table accumulator cache, and mini-batch AdamW CPU tuner.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
+use crate::bitboard::Bitboard;
 use crate::position::Position;
-use crate::types::{Color, Piece, PieceKind, Square, NUM_PIECES, NUM_SQUARES};
+use crate::types::{Color, Piece, Square, NUM_PIECES, NUM_SQUARES};
 
 pub const NUM_BUCKETS: usize = 6;
 pub const NUM_OUTPUT_BUCKETS: usize = 8;
@@ -18,22 +19,12 @@ pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 pub const EVAL_SCALE: i32 = 400;
 pub const XQNN_MAGIC: &[u8; 4] = b"XQNN";
-pub const XQNN_VERSION_V2: u32 = 2;
-pub const XQNN_VERSION: u32 = 3;
+pub const XQNN_VERSION: u32 = 1;
 
-const XQNN_V2_HEADER_LEN: usize = 32;
 const XQNN_HEADER_LEN: usize = 36;
 const XQNN_CHECKSUM_LEN: usize = 8;
 
-pub const XQNN_V2_FILE_LEN: usize = XQNN_V2_HEADER_LEN
-    + (L1_SIZE * 2)
-    + (NUM_FEATURES * L1_SIZE * 2)
-    + (L1_SIZE * 2)
-    + (L1_SIZE * 2)
-    + 4
-    + XQNN_CHECKSUM_LEN;
-
-pub const XQNN_V3_FILE_LEN: usize = XQNN_HEADER_LEN
+pub const XQNN_V1_FILE_LEN: usize = XQNN_HEADER_LEN
     + (L1_SIZE * 2)
     + (NUM_FEATURES * L1_SIZE * 2)
     + (NUM_OUTPUT_BUCKETS * L1_SIZE * 2) * 2
@@ -96,6 +87,45 @@ pub const fn feature_index(
     bucket * FEATURES_PER_BUCKET + rel_piece.index() * NUM_SQUARES + rel_sq.index()
 }
 
+/// Per-perspective, per-king-bucket/mirror Finny Table cache enabling fast bitboard-diff
+/// refreshes whenever a King crosses a bucket or horizontal mirror boundary.
+#[derive(Clone)]
+#[repr(align(32))]
+struct FinnyEntry {
+    v: [i16; L1_SIZE],
+    bb_pieces: [Bitboard; NUM_PIECES],
+    initialized: bool,
+}
+
+impl FinnyEntry {
+    const fn empty() -> Self {
+        Self {
+            v: [0; L1_SIZE],
+            bb_pieces: [Bitboard::EMPTY; NUM_PIECES],
+            initialized: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FinnyTable {
+    entries: [[FinnyEntry; NUM_BUCKETS * 2]; 2],
+}
+
+impl Default for FinnyTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FinnyTable {
+    pub fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| std::array::from_fn(|_| FinnyEntry::empty())),
+        }
+    }
+}
+
 /// Incremental dual-perspective (`[Red, Black]`) int16 HalfKA accumulator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(align(32))]
@@ -142,6 +172,59 @@ impl NnueAccumulator {
         }
     }
 
+    /// Refreshes `perspective` using `finny` bitboard-diff caching so repeated King bucket
+    /// transitions only add/subtract pieces that moved since the last visit to `(bucket, mirror_h)`.
+    #[inline]
+    pub fn refresh_perspective_cached(
+        &mut self,
+        pos: &Position,
+        perspective: Color,
+        weights: &NnueWeights,
+        finny: &mut FinnyTable,
+    ) {
+        let p_idx = perspective.index();
+        let (bucket, mirror_h) = king_bucket_and_mirror(perspective, pos.king_sq[p_idx]);
+        self.bucket[p_idx] = bucket;
+        self.mirror_h[p_idx] = mirror_h;
+
+        let slot = &mut finny.entries[p_idx][bucket * 2 + usize::from(mirror_h)];
+        if !slot.initialized {
+            slot.v = weights.l1_bias;
+            for (piece_idx, &bb) in pos.bb_pieces.iter().enumerate() {
+                let piece = Piece(piece_idx as u8);
+                for sq in bb {
+                    let f = feature_index(perspective, bucket, mirror_h, piece, sq);
+                    vec_add_i16(&mut slot.v, &weights.l1_weights[f]);
+                }
+            }
+            slot.bb_pieces = pos.bb_pieces;
+            slot.initialized = true;
+        } else {
+            for (piece_idx, (&cur_bb, prev_bb)) in pos
+                .bb_pieces
+                .iter()
+                .zip(slot.bb_pieces.iter_mut())
+                .enumerate()
+            {
+                let diff = cur_bb ^ *prev_bb;
+                if diff.is_empty() {
+                    continue;
+                }
+                let piece = Piece(piece_idx as u8);
+                for sq in cur_bb & diff {
+                    let f = feature_index(perspective, bucket, mirror_h, piece, sq);
+                    vec_add_i16(&mut slot.v, &weights.l1_weights[f]);
+                }
+                for sq in *prev_bb & diff {
+                    let f = feature_index(perspective, bucket, mirror_h, piece, sq);
+                    vec_sub_i16(&mut slot.v, &weights.l1_weights[f]);
+                }
+                *prev_bb = cur_bb;
+            }
+        }
+        self.v[p_idx] = slot.v;
+    }
+
     #[inline]
     pub fn refresh(&mut self, pos: &Position, weights: &NnueWeights) {
         self.refresh_perspective(pos, Color::Red, weights);
@@ -185,34 +268,6 @@ impl NnueAccumulator {
                 &weights.l1_weights[to_f],
                 &weights.l1_weights[from_f],
             );
-        }
-    }
-
-    /// Computes this accumulator from `prev` after `(moved, from -> to, captured)` has been
-    /// applied to `pos_after`. Falls back to single-perspective `refresh_perspective` only when
-    /// that perspective's King crosses a bucket or horizontal mirror boundary.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_move_from(
-        &mut self,
-        prev: &Self,
-        pos_after: &Position,
-        moved: Piece,
-        from: Square,
-        to: Square,
-        captured: Option<Piece>,
-        weights: &NnueWeights,
-    ) {
-        for persp in [Color::Red, Color::Black] {
-            let p_idx = persp.index();
-            if moved.kind() == PieceKind::King && moved.color() == persp {
-                let (nb, nm) = king_bucket_and_mirror(persp, to);
-                if nb != prev.bucket[p_idx] || nm != prev.mirror_h[p_idx] {
-                    self.refresh_perspective(pos_after, persp, weights);
-                    continue;
-                }
-            }
-            self.apply_non_king_delta_perspective(prev, persp, moved, from, to, captured, weights);
         }
     }
 }
@@ -316,9 +371,9 @@ impl NnueWeights {
         self.evaluate_accumulator(&acc, pos.side, pos.occ.count() as usize)
     }
 
-    /// Serializes the quantized network into `.xqnn` v3 (`3_879_500` bytes) with FNV-1a checksum.
+    /// Serializes the quantized network into `.xqnn` v1 (`3_879_500` bytes) with FNV-1a checksum.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(XQNN_V3_FILE_LEN);
+        let mut buf = Vec::with_capacity(XQNN_V1_FILE_LEN);
         buf.extend_from_slice(XQNN_MAGIC);
         buf.extend_from_slice(&XQNN_VERSION.to_le_bytes());
         buf.extend_from_slice(&(NUM_BUCKETS as u32).to_le_bytes());
@@ -356,44 +411,11 @@ impl NnueWeights {
         buf
     }
 
-    /// Serializes bucket `0` in `.xqnn` v2 format (`3_872_300` bytes) for compatibility checks.
-    pub fn to_bytes_v2_compat(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(XQNN_V2_FILE_LEN);
-        buf.extend_from_slice(XQNN_MAGIC);
-        buf.extend_from_slice(&XQNN_VERSION_V2.to_le_bytes());
-        buf.extend_from_slice(&(NUM_BUCKETS as u32).to_le_bytes());
-        buf.extend_from_slice(&(NUM_FEATURES as u32).to_le_bytes());
-        buf.extend_from_slice(&(L1_SIZE as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.qa as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.qb as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.eval_scale as u32).to_le_bytes());
-
-        for &b in &self.l1_bias {
-            buf.extend_from_slice(&b.to_le_bytes());
-        }
-        for row in self.l1_weights.iter() {
-            for &w in row {
-                buf.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        for &w in &self.l2_us[0] {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        for &w in &self.l2_them[0] {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        buf.extend_from_slice(&self.l2_bias[0].to_le_bytes());
-
-        let checksum = fnv1a_64(&buf);
-        buf.extend_from_slice(&checksum.to_le_bytes());
-        buf
-    }
-
-    /// Deserializes and checksum-verifies `.xqnn` v3 or v2 binary weight buffers.
+    /// Deserializes and checksum-verifies `.xqnn` v1 binary weight buffers.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != XQNN_V3_FILE_LEN && bytes.len() != XQNN_V2_FILE_LEN {
+        if bytes.len() != XQNN_V1_FILE_LEN {
             return Err(format!(
-                "invalid .xqnn size: expected {XQNN_V3_FILE_LEN} (v3) or {XQNN_V2_FILE_LEN} (v2) bytes, got {}",
+                "invalid .xqnn size: expected {XQNN_V1_FILE_LEN} (v1) bytes, got {}",
                 bytes.len()
             ));
         }
@@ -418,117 +440,64 @@ impl NnueWeights {
         let buckets = read_u32(8) as usize;
         let nf = read_u32(12) as usize;
         let l1 = read_u32(16) as usize;
+        let out_buckets = read_u32(20) as usize;
+        let qa = read_u32(24) as i32;
+        let qb = read_u32(28) as i32;
+        let eval_scale = read_u32(32) as i32;
 
-        if ver == XQNN_VERSION && bytes.len() == XQNN_V3_FILE_LEN {
-            let out_buckets = read_u32(20) as usize;
-            let qa = read_u32(24) as i32;
-            let qb = read_u32(28) as i32;
-            let eval_scale = read_u32(32) as i32;
-            if buckets != NUM_BUCKETS
-                || nf != NUM_FEATURES
-                || l1 != L1_SIZE
-                || out_buckets != NUM_OUTPUT_BUCKETS
-                || !(1..=255).contains(&qa)
-                || !(1..=1024).contains(&qb)
-                || !(1..=4000).contains(&eval_scale)
-            {
-                return Err(format!(
-                    "incompatible .xqnn v3 architecture: buckets={buckets} features={nf} l1={l1} out={out_buckets} qa={qa} qb={qb} scale={eval_scale}"
-                ));
-            }
-
-            let mut offset = XQNN_HEADER_LEN;
-            let (l1_bias, l1_weights) = Self::read_l1_section(bytes, &mut offset);
-
-            let mut l2_us = [[0i16; L1_SIZE]; NUM_OUTPUT_BUCKETS];
-            for row in &mut l2_us {
-                for dst in row.iter_mut() {
-                    *dst = read_i16_at(bytes, &mut offset);
-                }
-            }
-            let mut l2_them = [[0i16; L1_SIZE]; NUM_OUTPUT_BUCKETS];
-            for row in &mut l2_them {
-                for dst in row.iter_mut() {
-                    *dst = read_i16_at(bytes, &mut offset);
-                }
-            }
-            let mut l2_bias = [0i32; NUM_OUTPUT_BUCKETS];
-            for dst in &mut l2_bias {
-                *dst = read_i32_at(bytes, &mut offset);
-            }
-
-            Ok(Self {
-                qa,
-                qb,
-                eval_scale,
-                l1_bias,
-                l1_weights,
-                l2_us,
-                l2_them,
-                l2_bias,
-            })
-        } else if ver == XQNN_VERSION_V2 && bytes.len() == XQNN_V2_FILE_LEN {
-            let qa = read_u32(20) as i32;
-            let qb = read_u32(24) as i32;
-            let eval_scale = read_u32(28) as i32;
-            if buckets != NUM_BUCKETS
-                || nf != NUM_FEATURES
-                || l1 != L1_SIZE
-                || !(1..=255).contains(&qa)
-                || !(1..=1024).contains(&qb)
-                || !(1..=4000).contains(&eval_scale)
-            {
-                return Err(format!(
-                    "incompatible .xqnn v2 architecture: buckets={buckets} features={nf} l1={l1} qa={qa} qb={qb} scale={eval_scale}"
-                ));
-            }
-
-            let mut offset = XQNN_V2_HEADER_LEN;
-            let (l1_bias, l1_weights) = Self::read_l1_section(bytes, &mut offset);
-
-            let mut u_row = [0i16; L1_SIZE];
-            for dst in &mut u_row {
-                *dst = read_i16_at(bytes, &mut offset);
-            }
-            let mut t_row = [0i16; L1_SIZE];
-            for dst in &mut t_row {
-                *dst = read_i16_at(bytes, &mut offset);
-            }
-            let b0 = read_i32_at(bytes, &mut offset);
-
-            Ok(Self {
-                qa,
-                qb,
-                eval_scale,
-                l1_bias,
-                l1_weights,
-                l2_us: [u_row; NUM_OUTPUT_BUCKETS],
-                l2_them: [t_row; NUM_OUTPUT_BUCKETS],
-                l2_bias: [b0; NUM_OUTPUT_BUCKETS],
-            })
-        } else {
-            Err(format!(
-                "incompatible .xqnn version/size: v={ver} bytes={}",
-                bytes.len()
-            ))
+        if ver != XQNN_VERSION
+            || buckets != NUM_BUCKETS
+            || nf != NUM_FEATURES
+            || l1 != L1_SIZE
+            || out_buckets != NUM_OUTPUT_BUCKETS
+            || !(1..=255).contains(&qa)
+            || !(1..=1024).contains(&qb)
+            || !(1..=4000).contains(&eval_scale)
+        {
+            return Err(format!(
+                "incompatible .xqnn v1 architecture: v={ver} buckets={buckets} features={nf} l1={l1} out={out_buckets} qa={qa} qb={qb} scale={eval_scale}"
+            ));
         }
-    }
 
-    fn read_l1_section(
-        bytes: &[u8],
-        offset: &mut usize,
-    ) -> ([i16; L1_SIZE], Box<[[i16; L1_SIZE]; NUM_FEATURES]>) {
+        let mut offset = XQNN_HEADER_LEN;
         let mut l1_bias = [0i16; L1_SIZE];
         for dst in &mut l1_bias {
-            *dst = read_i16_at(bytes, offset);
+            *dst = read_i16_at(bytes, &mut offset);
         }
         let mut l1_weights = Self::alloc_zero_l1_weights();
         for row in l1_weights.iter_mut() {
             for dst in row.iter_mut() {
-                *dst = read_i16_at(bytes, offset);
+                *dst = read_i16_at(bytes, &mut offset);
             }
         }
-        (l1_bias, l1_weights)
+
+        let mut l2_us = [[0i16; L1_SIZE]; NUM_OUTPUT_BUCKETS];
+        for row in &mut l2_us {
+            for dst in row.iter_mut() {
+                *dst = read_i16_at(bytes, &mut offset);
+            }
+        }
+        let mut l2_them = [[0i16; L1_SIZE]; NUM_OUTPUT_BUCKETS];
+        for row in &mut l2_them {
+            for dst in row.iter_mut() {
+                *dst = read_i16_at(bytes, &mut offset);
+            }
+        }
+        let mut l2_bias = [0i32; NUM_OUTPUT_BUCKETS];
+        for dst in &mut l2_bias {
+            *dst = read_i32_at(bytes, &mut offset);
+        }
+
+        Ok(Self {
+            qa,
+            qb,
+            eval_scale,
+            l1_bias,
+            l1_weights,
+            l2_us,
+            l2_them,
+            l2_bias,
+        })
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
@@ -584,6 +553,22 @@ unsafe fn vec_add_i16_avx2(acc: &mut [i16; L1_SIZE], w: &[i16; L1_SIZE]) {
         _mm256_storeu_si256(
             acc.as_mut_ptr().add(i).cast::<__m256i>(),
             _mm256_add_epi16(a, b),
+        );
+        i += 16;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vec_sub_i16_avx2(acc: &mut [i16; L1_SIZE], w: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16};
+    let mut i = 0;
+    while i < L1_SIZE {
+        let a = _mm256_loadu_si256(acc.as_ptr().add(i).cast::<__m256i>());
+        let b = _mm256_loadu_si256(w.as_ptr().add(i).cast::<__m256i>());
+        _mm256_storeu_si256(
+            acc.as_mut_ptr().add(i).cast::<__m256i>(),
+            _mm256_sub_epi16(a, b),
         );
         i += 16;
     }
@@ -737,6 +722,34 @@ pub fn vec_add_i16(acc: &mut [i16; L1_SIZE], w: &[i16; L1_SIZE]) {
     {
         for (a, &b) in acc.iter_mut().zip(w.iter()) {
             *a = a.wrapping_add(b);
+        }
+    }
+}
+
+#[inline]
+pub fn vec_sub_i16(acc: &mut [i16; L1_SIZE], w: &[i16; L1_SIZE]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::{vld1q_s16, vst1q_s16, vsubq_s16};
+        let mut i = 0;
+        while i < L1_SIZE {
+            let a = vld1q_s16(acc.as_ptr().add(i));
+            let b = vld1q_s16(w.as_ptr().add(i));
+            vst1q_s16(acc.as_mut_ptr().add(i), vsubq_s16(a, b));
+            i += 8;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { vec_sub_i16_avx2(acc, w) };
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (a, &b) in acc.iter_mut().zip(w.iter()) {
+            *a = a.wrapping_sub(b);
         }
     }
 }
@@ -989,7 +1002,7 @@ fn parse_tune_sample(line: &str) -> Option<TuneSample> {
     })
 }
 
-/// CPU mini-batch AdamW trainer for `.xqnn` v3 HalfKA SCReLU networks (`8` output buckets).
+/// CPU mini-batch AdamW trainer for `.xqnn` v1 HalfKA SCReLU networks (`8` output buckets).
 ///
 /// Accepts `<fen> | <red_cp> | <red_result>` or `<fen> | <red_result>`.
 pub fn run_nnue_tune(data_path: &str, epochs: usize, out_path: &str) {
@@ -1242,9 +1255,8 @@ pub fn run_nnue_tune(data_path: &str, epochs: usize, out_path: &str) {
     let qa_f = QA as f32;
     let qb_f = QB as f32;
     let qab_f = (QA * QB) as f32;
-    for i in 0..L1_SIZE {
-        weights.l1_bias[i] =
-            ((l1_bias[i] * qa_f).round() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    for (dst, &src) in weights.l1_bias.iter_mut().zip(l1_bias.iter()) {
+        *dst = ((src * qa_f).round() as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     }
     for ob in 0..NUM_OUTPUT_BUCKETS {
         for i in 0..L1_SIZE {
@@ -1267,7 +1279,7 @@ pub fn run_nnue_tune(data_path: &str, epochs: usize, out_path: &str) {
         return;
     }
     println!(
-        "tune-nnue v3 done: samples={} epochs={} mse={init_mse:.6}->{final_mse:.6} out={out_path}",
+        "tune-nnue v1 done: samples={} epochs={} mse={init_mse:.6}->{final_mse:.6} out={out_path}",
         samples.len(),
         epochs
     );
@@ -1360,11 +1372,13 @@ mod tests {
     }
 
     #[test]
-    fn nnue_incremental_matches_refresh_across_king_and_capture_moves() {
+    fn nnue_incremental_and_finny_cache_match_refresh_across_king_and_capture_moves() {
         let w = NnueWeights::new_deterministic_test();
         let mut pos = Position::from_fen("3ak4/9/2p6/9/9/4P4/9/2R6/9/4K4 w - - 0 1").unwrap();
+        let mut finny = FinnyTable::new();
         let mut acc = NnueAccumulator::zeroed();
-        acc.refresh(&pos, &w);
+        acc.refresh_perspective_cached(&pos, Color::Red, &w, &mut finny);
+        acc.refresh_perspective_cached(&pos, Color::Black, &w, &mut finny);
 
         let seq = [
             "c2c7", // Red Rook captures Black Pawn
@@ -1374,10 +1388,12 @@ mod tests {
             "d0d1", // Red King: rank 0 -> rank 1
             "f8e8", // Black King: mirrored right -> center (unmirrors)
             "d1e1", // Red King: left -> center
-            "e8e9", // Black King: rank 1 -> rank 0
+            "e8e9", // Black King: rank 1 -> rank 0 (revisits cached Finny slot after captures/moves)
             "e1f1", // Red King: center -> mirrored right bucket
             "d9e8", // Black Advisor quiet move
-            "c7d7", // Red Rook quiet move
+            "c7b7", // Red Rook quiet move
+            "e9d9", // Black King: center -> left bucket
+            "f1e1", // Red King: mirrored right -> center (revisits cached Finny slot)
         ];
 
         for mv_str in seq {
@@ -1387,23 +1403,46 @@ mod tests {
             let moved = pos.history.last().unwrap().moved;
 
             let mut updated = NnueAccumulator::zeroed();
-            updated.apply_move_from(&acc, &pos, moved, mv.from_sq(), mv.to_sq(), cap_before, &w);
+            for persp in [Color::Red, Color::Black] {
+                if moved.kind() == crate::types::PieceKind::King && moved.color() == persp {
+                    updated.refresh_perspective_cached(&pos, persp, &w, &mut finny);
+                } else {
+                    updated.apply_non_king_delta_perspective(
+                        &acc,
+                        persp,
+                        moved,
+                        mv.from_sq(),
+                        mv.to_sq(),
+                        cap_before,
+                        &w,
+                    );
+                }
+            }
             acc = updated;
 
             let mut fresh = NnueAccumulator::zeroed();
             fresh.refresh(&pos, &w);
-            assert_eq!(acc, fresh, "incremental drifted after {mv_str}");
+            assert_eq!(acc, fresh, "incremental/finny drifted after {mv_str}");
         }
+
+        // Verify FinnyTable diff refresh matches full refresh across arbitrary position jumps
+        let other = Position::startpos();
+        let mut cached_other = NnueAccumulator::zeroed();
+        cached_other.refresh_perspective_cached(&other, Color::Red, &w, &mut finny);
+        cached_other.refresh_perspective_cached(&other, Color::Black, &w, &mut finny);
+        let mut fresh_other = NnueAccumulator::zeroed();
+        fresh_other.refresh(&other, &w);
+        assert_eq!(cached_other, fresh_other);
     }
 
     #[test]
-    fn nnue_v3_binary_roundtrip_and_v2_backward_compat() {
+    fn nnue_v1_binary_roundtrip_and_rejects_invalid() {
         let w = NnueWeights::new_deterministic_test();
         let bytes = w.to_bytes();
-        assert_eq!(bytes.len(), XQNN_V3_FILE_LEN);
+        assert_eq!(bytes.len(), XQNN_V1_FILE_LEN);
         assert_eq!(bytes.len(), 3_879_500);
 
-        let loaded = NnueWeights::from_bytes(&bytes).expect("valid .xqnn v3 roundtrip");
+        let loaded = NnueWeights::from_bytes(&bytes).expect("valid .xqnn v1 roundtrip");
         assert_eq!(loaded, w);
 
         let mut corrupted = bytes.clone();
@@ -1411,24 +1450,11 @@ mod tests {
         assert!(NnueWeights::from_bytes(&corrupted).is_err());
 
         let mut wrong_ver = bytes;
-        wrong_ver[4] = 1;
+        wrong_ver[4] = 2;
         assert!(NnueWeights::from_bytes(&wrong_ver).is_err());
 
-        // Verify .xqnn v2 file (3_872_300 bytes) loads cleanly and matches bucket 0 output
-        let v2_bytes = w.to_bytes_v2_compat();
-        assert_eq!(v2_bytes.len(), XQNN_V2_FILE_LEN);
-        assert_eq!(v2_bytes.len(), 3_872_300);
-
-        let loaded_v2 = NnueWeights::from_bytes(&v2_bytes).expect("valid .xqnn v2 compat load");
-        let low_mat = Position::from_fen("4k4/9/9/9/9/9/9/4R4/9/4K4 w - - 0 1").unwrap();
-        let mut expected_rep = w.clone();
-        expected_rep.l2_us = [w.l2_us[0]; NUM_OUTPUT_BUCKETS];
-        expected_rep.l2_them = [w.l2_them[0]; NUM_OUTPUT_BUCKETS];
-        expected_rep.l2_bias = [w.l2_bias[0]; NUM_OUTPUT_BUCKETS];
-        assert_eq!(loaded_v2, expected_rep);
-        assert_eq!(
-            loaded_v2.evaluate_position(&low_mat),
-            w.evaluate_position(&low_mat)
-        );
+        // Unexpected byte length must be rejected
+        let wrong_len = vec![0u8; XQNN_V1_FILE_LEN - 7200];
+        assert!(NnueWeights::from_bytes(&wrong_len).is_err());
     }
 }

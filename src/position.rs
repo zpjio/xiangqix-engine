@@ -427,11 +427,7 @@ impl Position {
         self.move_piece_board_only(to, from, moved);
 
         if let Some(cap) = undo.captured {
-            self.board[to.index()] = Some(cap);
-            self.bb_pieces[cap.index()].set_bit(to);
-            self.bb_colors[cap.color().index()].set_bit(to);
-            self.occ.set_bit(to);
-            self.occ_file.0 |= 1u128 << to.file_rot_index();
+            self.restore_board_piece(to, cap);
         }
 
         self.halfmove_clock = undo.halfmove_clock;
@@ -440,6 +436,103 @@ impl Position {
         self.mg_pst = undo.mg_pst;
         self.eg_pst = undo.eg_pst;
         self.phase = undo.phase;
+    }
+
+    #[inline]
+    pub fn try_make_move(&mut self, mv: Move) -> Option<UndoInfo> {
+        let from = mv.from_sq();
+        let to = mv.to_sq();
+        let mover = self.side;
+        let moved = self
+            .piece_at(from)
+            .expect("try_make_move missing source piece");
+        let captured = self.piece_at(to);
+
+        if let Some(cap) = captured {
+            self.clear_board_piece(to, cap);
+        }
+        self.move_piece_board_only(from, to, moved);
+
+        if self.is_in_check(mover) {
+            self.move_piece_board_only(to, from, moved);
+            if let Some(cap) = captured {
+                self.restore_board_piece(to, cap);
+            }
+            return None;
+        }
+
+        let prev_hash = self.hash;
+        let undo = UndoInfo {
+            captured,
+            halfmove_clock: self.halfmove_clock,
+            fullmove_number: self.fullmove_number,
+            hash: prev_hash,
+            mg_pst: self.mg_pst,
+            eg_pst: self.eg_pst,
+            phase: self.phase,
+        };
+
+        let c = moved.color().index();
+        if let Some(cap) = captured {
+            let cc = cap.color().index();
+            self.hash ^= piece_key(cap, to);
+            self.mg_pst[cc] -= pst_mg(cap, to);
+            self.eg_pst[cc] -= pst_eg(cap, to);
+            self.phase -= PIECE_PHASE[cap.kind().index()];
+            self.halfmove_clock = 0;
+        } else {
+            self.halfmove_clock = self.halfmove_clock.saturating_add(1);
+        }
+
+        self.hash ^= piece_key(moved, from) ^ piece_key(moved, to) ^ side_key();
+        self.mg_pst[c] += pst_mg(moved, to) - pst_mg(moved, from);
+        self.eg_pst[c] += pst_eg(moved, to) - pst_eg(moved, from);
+
+        if mover == Color::Black {
+            self.fullmove_number = self.fullmove_number.saturating_add(1);
+        }
+        self.side = mover.opposite();
+
+        let is_capture = captured.is_some();
+        // Irreversible captures can never belong to a repetition cycle, so only compute
+        // `gave_check` on quiet moves where repetition detection and search reuse it.
+        let gave_check = if is_capture {
+            false
+        } else {
+            self.is_in_check(self.side)
+        };
+        self.history.push(HistoryEntry {
+            hash: prev_hash,
+            halfmove_clock: undo.halfmove_clock,
+            is_capture,
+            gave_check,
+            mover,
+            mv,
+            moved,
+        });
+
+        Some(undo)
+    }
+
+    #[inline]
+    pub fn is_legal_pseudo_move(&mut self, mv: Move) -> bool {
+        self.with_board_move(mv, |pos, us| !pos.is_in_check(us))
+    }
+
+    #[inline]
+    pub fn is_legal_and_gives_check(&mut self, mv: Move) -> bool {
+        self.with_board_move(mv, |pos, us| {
+            !pos.is_in_check(us) && pos.is_in_check(us.opposite())
+        })
+    }
+
+    pub fn has_any_legal_move(&mut self) -> bool {
+        let mut pseudo = crate::movegen::MoveList::new();
+        crate::movegen::generate_pseudo_legal(self, &mut pseudo, false);
+        pseudo
+            .as_slice()
+            .iter()
+            .any(|&mv| self.is_legal_pseudo_move(mv))
     }
 
     #[inline]
@@ -504,7 +597,10 @@ impl Position {
         search_ply: usize,
         allow_root_threefold: bool,
     ) -> RepetitionKind {
-        if (!allow_root_threefold && search_ply == 0) || self.history.is_empty() {
+        if (!allow_root_threefold && search_ply == 0)
+            || self.halfmove_clock < 4
+            || self.history.len() < 4
+        {
             return RepetitionKind::None;
         }
         let len = self.history.len();
@@ -592,24 +688,43 @@ impl Position {
     }
 
     #[inline]
-    fn capture_pin_safe(&mut self, from: Square, to: Square, mover: Piece, victim: Piece) -> bool {
+    fn clear_board_piece(&mut self, sq: Square, piece: Piece) {
+        self.board[sq.index()] = None;
+        self.bb_pieces[piece.index()].clear_bit(sq);
+        self.bb_colors[piece.color().index()].clear_bit(sq);
+        self.occ.clear_bit(sq);
+        self.occ_file.0 &= !(1u128 << sq.file_rot_index());
+    }
+
+    #[inline]
+    fn restore_board_piece(&mut self, sq: Square, piece: Piece) {
+        self.board[sq.index()] = Some(piece);
+        self.bb_pieces[piece.index()].set_bit(sq);
+        self.bb_colors[piece.color().index()].set_bit(sq);
+        self.occ.set_bit(sq);
+        self.occ_file.0 |= 1u128 << sq.file_rot_index();
+    }
+
+    #[inline]
+    fn with_board_move<R>(&mut self, mv: Move, f: impl FnOnce(&mut Self, Color) -> R) -> R {
+        let from = mv.from_sq();
+        let to = mv.to_sq();
+        let mover = self
+            .piece_at(from)
+            .expect("with_board_move missing source piece");
         let us = mover.color();
-        self.board[to.index()] = None;
-        self.bb_pieces[victim.index()].clear_bit(to);
-        self.bb_colors[victim.color().index()].clear_bit(to);
-        self.occ.clear_bit(to);
-        self.occ_file.0 &= !(1u128 << to.file_rot_index());
+        let captured = self.piece_at(to);
 
+        if let Some(cap) = captured {
+            self.clear_board_piece(to, cap);
+        }
         self.move_piece_board_only(from, to, mover);
-        let safe = !self.is_in_check(us);
+        let res = f(self, us);
         self.move_piece_board_only(to, from, mover);
-
-        self.board[to.index()] = Some(victim);
-        self.bb_pieces[victim.index()].set_bit(to);
-        self.bb_colors[victim.color().index()].set_bit(to);
-        self.occ.set_bit(to);
-        self.occ_file.0 |= 1u128 << to.file_rot_index();
-        safe
+        if let Some(cap) = captured {
+            self.restore_board_piece(to, cap);
+        }
+        res
     }
 
     fn threatened_enemy_ids(&mut self, ids: &[u8; NUM_SQUARES], attacker_color: Color) -> u32 {
@@ -637,9 +752,9 @@ impl Position {
             if id == 0 {
                 continue;
             }
-            let Some(victim) = self.piece_at(t) else {
+            if self.piece_at(t).is_none() {
                 continue;
-            };
+            }
             let bit = 1u32 << (id - 1);
             let atts = crate::search::see::attackers_to(
                 self,
@@ -654,13 +769,10 @@ impl Position {
             }
 
             for from in atts {
-                let Some(mover) = self.piece_at(from) else {
-                    continue;
-                };
-                if !self.capture_pin_safe(from, t, mover, victim) {
+                let cap_mv = Move::new(from, t, true);
+                if !self.is_legal_pseudo_move(cap_mv) {
                     continue;
                 }
-                let cap_mv = Move::new(from, t, true);
                 if crate::search::see::see_ge(self, cap_mv, 1) {
                     all_mask |= bit;
                     break;

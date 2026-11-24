@@ -34,11 +34,7 @@ pub struct TimeManager {
 }
 
 impl TimeManager {
-    pub fn new(limits: &SearchLimits, side: Color, max_default_depth: u32) -> Self {
-        Self::new_with_ponder(limits, side, max_default_depth, None)
-    }
-
-    pub fn new_with_ponder(
+    pub fn new(
         limits: &SearchLimits,
         side: Color,
         max_default_depth: u32,
@@ -110,19 +106,35 @@ impl TimeManager {
     }
 
     #[inline]
+    pub fn has_node_limit(&self) -> bool {
+        self.node_limit.is_some()
+    }
+
+    #[inline]
     pub fn should_stop_hard(
         &self,
         local_nodes: u64,
         total_nodes: u64,
         stop_flag: &AtomicBool,
     ) -> bool {
-        if stop_flag.load(Ordering::Relaxed) {
-            return true;
-        }
         if let Some(limit) = self.node_limit {
-            if total_nodes >= limit {
+            if total_nodes >= limit || stop_flag.load(Ordering::Relaxed) {
                 return true;
             }
+            if (local_nodes & 1023) == 0 && !self.is_pondering() {
+                if let Some(hard) = self.hard_ms {
+                    if self.elapsed_ms() >= hard {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (local_nodes & 255) != 0 {
+            return false;
+        }
+        if stop_flag.load(Ordering::Relaxed) {
+            return true;
         }
         if (local_nodes & 1023) == 0 && !self.is_pondering() {
             if let Some(hard) = self.hard_ms {
@@ -132,11 +144,6 @@ impl TimeManager {
             }
         }
         false
-    }
-
-    #[inline]
-    pub fn should_stop_soft(&self, next_depth: u32, nodes: u64, stop_flag: &AtomicBool) -> bool {
-        self.should_stop_soft_scaled(next_depth, nodes, stop_flag, 100)
     }
 
     #[inline]

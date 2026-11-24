@@ -54,6 +54,20 @@ fn xiangqi_stalemate_is_loss() {
     let out_w = engine.search(&pre, &limits, &stop, |_| {});
     assert_eq!(out_w.bestmove.to_uci(), "a1a8");
     assert!(out_w.lines[0].score_cp >= MATE_THRESHOLD);
+
+    // Even at depth=1 (relying on QSearch leaf stalemate detection), `a1a8` is scored as mate-in-1.
+    let mut engine_d1 = SearchEngine::new(SearchConfig::default());
+    let out_d1 = engine_d1.search(
+        &pre,
+        &SearchLimits {
+            depth: Some(1),
+            ..SearchLimits::default()
+        },
+        &stop,
+        |_| {},
+    );
+    assert_eq!(out_d1.bestmove.to_uci(), "a1a8");
+    assert!(out_d1.lines[0].score_cp >= MATE_THRESHOLD);
 }
 
 #[test]

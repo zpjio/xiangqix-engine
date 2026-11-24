@@ -5,7 +5,6 @@
 
 use crate::attacks::{cannon_capture_attacks, knight_attacks, rook_attacks};
 use crate::bitboard::{Bitboard, BLACK_HALF, FILE_MASKS, PALACE_MASK, RED_HALF};
-use crate::eval::Evaluator;
 use crate::position::Position;
 use crate::types::{Color, Piece, PieceKind, Square, NUM_PIECES, NUM_PIECE_KINDS, NUM_SQUARES};
 
@@ -596,7 +595,7 @@ impl HceEvaluator {
             .is_not_empty()
     }
 
-    pub fn evaluate_with_params(&self, pos: &Position, params: &HceParams) -> i32 {
+    pub fn evaluate_with_params(pos: &Position, params: &HceParams) -> i32 {
         if !Self::has_winning_material(pos) {
             return 0;
         }
@@ -623,6 +622,18 @@ impl HceEvaluator {
         (raw_tapered * scale_12) / 12 + params.tempo
     }
 
+    /// Evaluates `pos` with Tapered HCE + endgame fortress/activity bonuses, clamped strictly
+    /// within non-penalty bounds (`[-12_000, 12_000]`).
+    #[inline]
+    pub fn evaluate_hce(pos: &Position) -> i32 {
+        if !Self::has_winning_material(pos) {
+            return 0;
+        }
+        (Self::evaluate_with_params(pos, &DEFAULT_PARAMS)
+            + crate::endgame::evaluate_endgame_bonus(pos))
+        .clamp(-12_000, 12_000)
+    }
+
     /// Evaluates a pre-maintained HalfKA `NnueAccumulator` in Pure NNUE mode with
     /// endgame fortress scaling as a low-phase safety guard.
     #[inline]
@@ -635,59 +646,48 @@ impl HceEvaluator {
             return 0;
         }
         let raw = weights.evaluate_accumulator(acc, pos.side, pos.occ.count() as usize);
-        if pos.phase <= 16 {
+        let scaled = if pos.phase <= 16 {
             let us_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side);
             let them_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side.opposite());
             let scale_12 = crate::endgame::compute_endgame_scale_12(&us_mat, &them_mat, raw);
             (raw * scale_12) / 12
         } else {
             raw
-        }
+        };
+        scaled.clamp(-12_000, 12_000)
     }
 
-    /// Evaluates `pos` in Pure NNUE mode when an external `.xqnn` v2 network is active and
-    /// `use_nnue` is enabled; otherwise falls back to Tapered HCE + endgame bonus.
+    /// Evaluates `pos` using `active_nnue` if loaded/enabled, or Tapered HCE + endgame bonus.
     #[inline]
-    pub fn evaluate_hybrid(
-        &self,
+    pub fn evaluate_position(
         pos: &Position,
-        use_nnue: bool,
-        custom_nnue: Option<&crate::eval::nnue::NnueWeights>,
+        active_nnue: Option<&crate::eval::nnue::NnueWeights>,
     ) -> i32 {
-        if !Self::has_winning_material(pos) {
-            return 0;
-        }
-        if let Some(w) = custom_nnue.filter(|_| use_nnue) {
+        if let Some(w) = active_nnue {
+            if !Self::has_winning_material(pos) {
+                return 0;
+            }
             let mut acc = crate::eval::nnue::NnueAccumulator::zeroed();
             acc.refresh(pos, w);
             return Self::evaluate_pure_nnue_acc(pos, &acc, w);
         }
-        self.evaluate_with_params(pos, &DEFAULT_PARAMS)
-            + crate::endgame::evaluate_endgame_bonus(pos)
+        Self::evaluate_hce(pos)
     }
 
-    /// Formats a diagnostic summary of the current position's static evaluation using the
-    /// active Pure NNUE (`EvalFile`) or Tapered HCE fallback mode.
-    pub fn explain_with_nnue(
-        &self,
+    /// Formats a diagnostic summary of `pos`'s static evaluation using `active_nnue` or HCE.
+    pub fn explain_position(
         pos: &Position,
-        use_nnue: bool,
-        custom_nnue: Option<&crate::eval::nnue::NnueWeights>,
+        active_nnue: Option<&crate::eval::nnue::NnueWeights>,
     ) -> String {
         let f = extract_features(pos);
-        let hce_cp = if Self::has_winning_material(pos) {
-            evaluate_features_with_params(&f, &DEFAULT_PARAMS)
-                + crate::endgame::evaluate_endgame_bonus(pos)
-        } else {
-            0
-        };
-        if let Some(w) = custom_nnue.filter(|_| use_nnue) {
+        let hce_cp = Self::evaluate_hce(pos);
+        if let Some(w) = active_nnue {
             let nnue_raw = if Self::has_winning_material(pos) {
                 w.evaluate_position(pos)
             } else {
                 0
             };
-            let total_cp = self.evaluate_hybrid(pos, true, Some(w));
+            let total_cp = Self::evaluate_position(pos, Some(w));
             let red_cp = if pos.side == Color::Red {
                 total_cp
             } else {
@@ -717,18 +717,6 @@ impl HceEvaluator {
             f.pst_eg_diff
         )
     }
-
-    /// Formats a diagnostic summary of the current position's static HCE evaluation.
-    pub fn explain(&self, pos: &Position) -> String {
-        self.explain_with_nnue(pos, false, None)
-    }
-}
-
-impl Evaluator for HceEvaluator {
-    #[inline]
-    fn evaluate(&self, pos: &Position) -> i32 {
-        self.evaluate_with_params(pos, &DEFAULT_PARAMS)
-    }
 }
 
 #[cfg(test)]
@@ -738,24 +726,24 @@ mod tests {
     #[test]
     fn hce_startpos_is_near_tempo() {
         let pos = Position::startpos();
-        let eval = HceEvaluator;
-        assert_eq!(eval.evaluate(&pos), DEFAULT_PARAMS.tempo);
+        assert_eq!(HceEvaluator::evaluate_hce(&pos), DEFAULT_PARAMS.tempo);
     }
 
     #[test]
     fn hce_vertical_symmetry_holds() {
-        let eval = HceEvaluator;
         // Asymmetric hollow cannon, connected pawns, connected rooks, palace attack.
         let red_fen = "3ak4/9/4b4/9/R3R4/2PP5/9/4C4/9/4K4 w - - 0 1";
         let black_fen = "4k4/9/4c4/9/2pp5/r3r4/9/4B4/9/3AK4 b - - 0 1";
         let p_red = Position::from_fen(red_fen).unwrap();
         let p_black = Position::from_fen(black_fen).unwrap();
-        assert_eq!(eval.evaluate(&p_red), eval.evaluate(&p_black));
+        assert_eq!(
+            HceEvaluator::evaluate_hce(&p_red),
+            HceEvaluator::evaluate_hce(&p_black)
+        );
     }
 
     #[test]
     fn hce_linear_features_match_evaluate() {
-        let eval = HceEvaluator;
         let fens = [
             crate::START_FEN,
             "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 b - - 1 2",
@@ -764,7 +752,7 @@ mod tests {
         ];
         for fen in fens {
             let pos = Position::from_fen(fen).unwrap();
-            let direct = eval.evaluate(&pos);
+            let direct = HceEvaluator::evaluate_with_params(&pos, &DEFAULT_PARAMS);
             let f = extract_features(&pos);
             let linear = evaluate_features_with_params(&f, &DEFAULT_PARAMS);
             assert_eq!(linear, direct, "feature mismatch on {fen}");
@@ -773,16 +761,15 @@ mod tests {
 
     #[test]
     fn hce_hollow_cannon_and_drawish_endgame_direction() {
-        let eval = HceEvaluator;
         // Hollow cannon on e-file gives substantial boost over off-file cannon
         let hollow = Position::from_fen("3ak4/9/9/9/9/9/9/9/4C4/4K4 w - - 0 1").unwrap();
         let side = Position::from_fen("3ak4/9/9/9/9/9/9/9/2C6/4K4 w - - 0 1").unwrap();
-        assert!(eval.evaluate(&hollow) > eval.evaluate(&side) + 50);
+        assert!(HceEvaluator::evaluate_hce(&hollow) > HceEvaluator::evaluate_hce(&side) + 50);
 
         // Single cannon vs full advisors+elephants scales drawishly below bare 400cp material
         let single_cannon_vs_full =
             Position::from_fen("2bakab2/9/4b4/9/9/9/9/4C4/9/4K4 w - - 0 1").unwrap();
-        let sc = eval.evaluate(&single_cannon_vs_full);
+        let sc = HceEvaluator::evaluate_hce(&single_cannon_vs_full);
         assert!(sc < 120, "expected drawish scaling, got {sc}");
     }
 }

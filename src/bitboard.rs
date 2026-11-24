@@ -134,17 +134,17 @@ impl Bitboard {
     }
 
     #[inline]
-    pub fn set_bit(&mut self, sq: Square) {
+    pub const fn set_bit(&mut self, sq: Square) {
         self.0 |= 1u128 << sq.0;
     }
 
     #[inline]
-    pub fn clear_bit(&mut self, sq: Square) {
+    pub const fn clear_bit(&mut self, sq: Square) {
         self.0 &= !(1u128 << sq.0);
     }
 
     #[inline]
-    pub fn toggle_bit(&mut self, sq: Square) {
+    pub const fn toggle_bit(&mut self, sq: Square) {
         self.0 ^= 1u128 << sq.0;
     }
 }

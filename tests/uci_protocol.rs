@@ -263,7 +263,7 @@ fn uci_subprocess_handshake_multipv_and_async_stop() {
 }
 
 #[test]
-fn uci_evalfile_v2_updates_eval_and_searches_cleanly() {
+fn uci_evalfile_v1_updates_eval_and_searches_cleanly() {
     struct TempCleanup(std::path::PathBuf);
     impl Drop for TempCleanup {
         fn drop(&mut self) {
@@ -272,10 +272,10 @@ fn uci_evalfile_v2_updates_eval_and_searches_cleanly() {
     }
 
     let tmp_path =
-        std::env::temp_dir().join(format!("xiangqix_v2_uci_test_{}.xqnn", std::process::id()));
+        std::env::temp_dir().join(format!("xiangqix_v1_uci_test_{}.xqnn", std::process::id()));
     let _guard = TempCleanup(tmp_path.clone());
     let weights = xiangqix_engine::NnueWeights::new_deterministic_test();
-    weights.save_to_file(&tmp_path).expect("save temp .xqnn v2");
+    weights.save_to_file(&tmp_path).expect("save temp .xqnn v1");
 
     let bin = env!("CARGO_BIN_EXE_xiangqix-engine");
     let mut child = Command::new(bin)
@@ -332,7 +332,7 @@ fn uci_evalfile_v2_updates_eval_and_searches_cleanly() {
         }
         line.clear();
     }
-    assert!(got_bestmove, "expected bestmove using loaded .xqnn v2");
+    assert!(got_bestmove, "expected bestmove using loaded .xqnn v1");
 
     writeln!(stdin, "quit").unwrap();
     stdin.flush().unwrap();

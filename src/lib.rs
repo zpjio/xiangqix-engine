@@ -18,7 +18,7 @@ pub mod uci;
 pub mod zobrist;
 
 pub use book::{OpeningBook, DEFAULT_BOOK};
-pub use eval::{NnueAccumulator, NnueWeights};
+pub use eval::{FinnyTable, NnueAccumulator, NnueWeights};
 pub use notation::{move_to_chinese, parse_chinese_move};
 pub use position::{Position, START_FEN};
 pub use search::{SearchConfig, SearchEngine, SearchLimits, SearchLine, SearchOutcome};
@@ -39,7 +39,7 @@ pub fn run_bench_threads(depth: u32, threads: usize) -> (u64, u128) {
     run_bench_with_eval(depth, threads, None).expect("default internal bench")
 }
 
-/// Runs the multi-position benchmark with optional `EvalFile` (`.xqnn` v2 or `"none"`/`"hce"`).
+/// Runs the multi-position benchmark with optional `EvalFile` (`.xqnn` v1 or `"none"`/`"hce"`).
 pub fn run_bench_with_eval(
     depth: u32,
     threads: usize,

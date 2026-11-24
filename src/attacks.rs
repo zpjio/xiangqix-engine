@@ -1,7 +1,5 @@
 //! Precomputed L1/L2-friendly Xiangqi attack and sliding tables.
 
-use std::sync::LazyLock;
-
 use crate::bitboard::{Bitboard, PALACE_MASK};
 use crate::types::{Color, Square, FILES, NUM_SQUARES, RANKS};
 
@@ -29,11 +27,14 @@ pub struct AttackTables {
     pub file_expand: [Bitboard; 1024],
 }
 
-pub static TABLES: LazyLock<AttackTables> = LazyLock::new(AttackTables::init);
+pub static TABLES: AttackTables = AttackTables::init();
 
-fn slide_line(pos: usize, len: usize, occ_mask: usize, cannon_capture: bool) -> u16 {
+const fn slide_line(pos: usize, len: usize, occ_mask: usize, cannon_capture: bool) -> u16 {
+    const DIRS: [isize; 2] = [-1, 1];
     let mut out = 0u16;
-    for dir in [-1isize, 1isize] {
+    let mut d = 0usize;
+    while d < 2 {
+        let dir = DIRS[d];
         let mut jumped = false;
         let mut cur = pos as isize + dir;
         while cur >= 0 && cur < len as isize {
@@ -54,12 +55,31 @@ fn slide_line(pos: usize, len: usize, occ_mask: usize, cannon_capture: bool) -> 
             }
             cur += dir;
         }
+        d += 1;
     }
     out
 }
 
 impl AttackTables {
-    fn init() -> Self {
+    const fn init() -> Self {
+        type KnightHop = ((i8, i8), [(i8, i8); 2]);
+        const COLORS: [Color; 2] = [Color::Red, Color::Black];
+        const KING_STEPS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        const ADV_STEPS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+        const ELEPHANT_STEPS: [(i8, i8); 4] = [(2, 2), (2, -2), (-2, 2), (-2, -2)];
+        const KNIGHT_HOPS: [KnightHop; 4] = [
+            ((0, 1), [(-1, 2), (1, 2)]),
+            ((0, -1), [(-1, -2), (1, -2)]),
+            ((1, 0), [(2, -1), (2, 1)]),
+            ((-1, 0), [(-2, -1), (-2, 1)]),
+        ];
+        const REV_KNIGHT_HOPS: [KnightHop; 4] = [
+            ((1, 1), [(2, 1), (1, 2)]),
+            ((1, -1), [(2, -1), (1, -2)]),
+            ((-1, 1), [(-2, 1), (-1, 2)]),
+            ((-1, -1), [(-2, -1), (-1, -2)]),
+        ];
+
         let mut t = Self {
             king: [Bitboard::EMPTY; NUM_SQUARES],
             advisor: [Bitboard::EMPTY; NUM_SQUARES],
@@ -78,64 +98,85 @@ impl AttackTables {
             file_expand: [Bitboard::EMPTY; 1024],
         };
 
-        for (m, dst) in t.file_expand.iter_mut().enumerate() {
+        let mut m = 0usize;
+        while m < 1024 {
             let mut bb = 0u128;
-            for r in 0..RANKS {
+            let mut r = 0u8;
+            while r < RANKS {
                 if (m & (1usize << r)) != 0 {
                     bb |= 1u128 << (r as u32 * FILES as u32);
                 }
+                r += 1;
             }
-            *dst = Bitboard(bb);
+            t.file_expand[m] = Bitboard(bb);
+            m += 1;
         }
 
-        for f in 0..FILES as usize {
-            for occ in 0..512usize {
+        let mut f = 0usize;
+        while f < FILES as usize {
+            let mut occ = 0usize;
+            while occ < 512 {
                 t.rank_rook[f][occ] = slide_line(f, FILES as usize, occ, false);
                 t.rank_cannon_cap[f][occ] = slide_line(f, FILES as usize, occ, true);
+                occ += 1;
             }
+            f += 1;
         }
-        for r in 0..RANKS as usize {
-            for occ in 0..1024usize {
+        let mut r = 0usize;
+        while r < RANKS as usize {
+            let mut occ = 0usize;
+            while occ < 1024 {
                 t.file_rook[r][occ] = slide_line(r, RANKS as usize, occ, false);
                 t.file_cannon_cap[r][occ] = slide_line(r, RANKS as usize, occ, true);
+                occ += 1;
             }
+            r += 1;
         }
 
-        for rank in 0..RANKS {
-            for file in 0..FILES {
-                let sq = Square::new(file, rank).unwrap();
+        let mut rank = 0u8;
+        while rank < RANKS {
+            let mut file = 0u8;
+            while file < FILES {
+                let sq = Square::from_index_unchecked(rank * FILES + file);
                 let idx = sq.index();
-                let f = file as i8;
-                let r = rank as i8;
+                let f_i = file as i8;
+                let r_i = rank as i8;
 
                 // King & Advisor (palace bounds per color)
-                for color in [Color::Red, Color::Black] {
+                let mut ci = 0usize;
+                while ci < 2 {
+                    let color = COLORS[ci];
                     let palace = PALACE_MASK[color.index()];
                     if palace.contains(sq) {
-                        for (df, dr) in [(1i8, 0), (-1, 0), (0, 1), (0, -1)] {
-                            if let Some(to) = offset_sq(f, r, df, dr) {
+                        let mut si = 0usize;
+                        while si < 4 {
+                            let (df, dr) = KING_STEPS[si];
+                            if let Some(to) = offset_sq(f_i, r_i, df, dr) {
                                 if palace.contains(to) {
                                     t.king[idx].set_bit(to);
                                 }
                             }
-                        }
-                        for (df, dr) in [(1i8, 1), (1, -1), (-1, 1), (-1, -1)] {
-                            if let Some(to) = offset_sq(f, r, df, dr) {
+                            let (adf, adr) = ADV_STEPS[si];
+                            if let Some(to) = offset_sq(f_i, r_i, adf, adr) {
                                 if palace.contains(to) {
                                     t.advisor[idx].set_bit(to);
                                 }
                             }
+                            si += 1;
                         }
                     }
+                    ci += 1;
                 }
 
                 // Pawn forward + side after crossing river
-                for color in [Color::Red, Color::Black] {
+                let mut ci = 0usize;
+                while ci < 2 {
+                    let color = COLORS[ci];
                     let fwd = match color {
                         Color::Red => 1i8,
                         Color::Black => -1i8,
                     };
-                    if let Some(to) = offset_sq(f, r, 0, fwd) {
+                    if let Some(to) = offset_sq(f_i, r_i, 0, fwd) {
                         t.pawn[color.index()][idx].set_bit(to);
                     }
                     let crossed = match color {
@@ -143,91 +184,107 @@ impl AttackTables {
                         Color::Black => rank <= 4,
                     };
                     if crossed {
-                        for df in [-1i8, 1] {
-                            if let Some(to) = offset_sq(f, r, df, 0) {
-                                t.pawn[color.index()][idx].set_bit(to);
-                            }
+                        if let Some(to) = offset_sq(f_i, r_i, -1, 0) {
+                            t.pawn[color.index()][idx].set_bit(to);
+                        }
+                        if let Some(to) = offset_sq(f_i, r_i, 1, 0) {
+                            t.pawn[color.index()][idx].set_bit(to);
                         }
                     }
+                    ci += 1;
                 }
 
                 // Elephant (restricted to own half of river)
                 let mut elen = 0usize;
-                for (df, dr) in [(2i8, 2), (2, -2), (-2, 2), (-2, -2)] {
-                    let Some(eye) = offset_sq(f, r, df / 2, dr / 2) else {
-                        continue;
-                    };
-                    let Some(to) = offset_sq(f, r, df, dr) else {
-                        continue;
-                    };
-                    let same_half = (rank <= 4 && to.rank() <= 4) || (rank >= 5 && to.rank() >= 5);
-                    if same_half {
-                        t.elephant[idx][elen] = (eye.0, to.0);
-                        elen += 1;
+                let mut ei = 0usize;
+                while ei < 4 {
+                    let (df, dr) = ELEPHANT_STEPS[ei];
+                    if let Some(eye) = offset_sq(f_i, r_i, df / 2, dr / 2) {
+                        if let Some(to) = offset_sq(f_i, r_i, df, dr) {
+                            let same_half =
+                                (rank <= 4 && to.rank() <= 4) || (rank >= 5 && to.rank() >= 5);
+                            if same_half {
+                                t.elephant[idx][elen] = (eye.0, to.0);
+                                elen += 1;
+                            }
+                        }
                     }
+                    ei += 1;
                 }
                 t.elephant_len[idx] = elen as u8;
 
                 // Forward knight hops grouped by orthogonal leg
-                let knight_hops = [
-                    ((0i8, 1i8), [(-1i8, 2i8), (1, 2)]),
-                    ((0, -1), [(-1, -2), (1, -2)]),
-                    ((1, 0), [(2, -1), (2, 1)]),
-                    ((-1, 0), [(-2, -1), (-2, 1)]),
-                ];
                 let mut klen = 0usize;
-                for ((ldf, ldr), dests) in knight_hops {
-                    let Some(leg) = offset_sq(f, r, ldf, ldr) else {
-                        continue;
-                    };
-                    let mut bb = Bitboard::EMPTY;
-                    for (df, dr) in dests {
-                        if let Some(to) = offset_sq(f, r, df, dr) {
-                            bb.set_bit(to);
+                let mut ki = 0usize;
+                while ki < 4 {
+                    let ((ldf, ldr), dests) = KNIGHT_HOPS[ki];
+                    if let Some(leg) = offset_sq(f_i, r_i, ldf, ldr) {
+                        let mut bb = Bitboard::EMPTY;
+                        let mut di = 0usize;
+                        while di < 2 {
+                            let (df, dr) = dests[di];
+                            if let Some(to) = offset_sq(f_i, r_i, df, dr) {
+                                bb.set_bit(to);
+                            }
+                            di += 1;
+                        }
+                        if bb.is_not_empty() {
+                            t.knight[idx][klen] = (leg.0, bb);
+                            klen += 1;
                         }
                     }
-                    if bb.is_not_empty() {
-                        t.knight[idx][klen] = (leg.0, bb);
-                        klen += 1;
-                    }
+                    ki += 1;
                 }
                 t.knight_len[idx] = klen as u8;
 
                 // Reverse knight attacks grouped by diagonal leg relative to target square
-                let rev_knight_hops = [
-                    ((1i8, 1i8), [(2i8, 1i8), (1, 2)]),
-                    ((1, -1), [(2, -1), (1, -2)]),
-                    ((-1, 1), [(-2, 1), (-1, 2)]),
-                    ((-1, -1), [(-2, -1), (-1, -2)]),
-                ];
                 let mut krlen = 0usize;
-                for ((ldf, ldr), srcs) in rev_knight_hops {
-                    let Some(leg) = offset_sq(f, r, ldf, ldr) else {
-                        continue;
-                    };
-                    let mut bb = Bitboard::EMPTY;
-                    for (df, dr) in srcs {
-                        if let Some(src) = offset_sq(f, r, df, dr) {
-                            bb.set_bit(src);
+                let mut kri = 0usize;
+                while kri < 4 {
+                    let ((ldf, ldr), srcs) = REV_KNIGHT_HOPS[kri];
+                    if let Some(leg) = offset_sq(f_i, r_i, ldf, ldr) {
+                        let mut bb = Bitboard::EMPTY;
+                        let mut si = 0usize;
+                        while si < 2 {
+                            let (df, dr) = srcs[si];
+                            if let Some(src) = offset_sq(f_i, r_i, df, dr) {
+                                bb.set_bit(src);
+                            }
+                            si += 1;
+                        }
+                        if bb.is_not_empty() {
+                            t.knight_rev[idx][krlen] = (leg.0, bb);
+                            krlen += 1;
                         }
                     }
-                    if bb.is_not_empty() {
-                        t.knight_rev[idx][krlen] = (leg.0, bb);
-                        krlen += 1;
-                    }
+                    kri += 1;
                 }
                 t.knight_rev_len[idx] = krlen as u8;
+
+                file += 1;
             }
+            rank += 1;
         }
 
         // Exact inverse of forward pawn attacks (handles river asymmetry cleanly)
-        for color in [Color::Red, Color::Black] {
-            for from_idx in 0..NUM_SQUARES {
+        let mut ci = 0usize;
+        while ci < 2 {
+            let color = COLORS[ci];
+            let c_idx = color.index();
+            let mut from_idx = 0usize;
+            while from_idx < NUM_SQUARES {
                 let from_sq = Square::from_index_unchecked(from_idx as u8);
-                for dest_sq in t.pawn[color.index()][from_idx] {
-                    t.pawn_rev[color.index()][dest_sq.index()].set_bit(from_sq);
+                let mut dest_idx = 0usize;
+                while dest_idx < NUM_SQUARES {
+                    let dest_sq = Square::from_index_unchecked(dest_idx as u8);
+                    if t.pawn[c_idx][from_idx].contains(dest_sq) {
+                        t.pawn_rev[c_idx][dest_idx].set_bit(from_sq);
+                    }
+                    dest_idx += 1;
                 }
+                from_idx += 1;
             }
+            ci += 1;
         }
 
         t
@@ -235,7 +292,7 @@ impl AttackTables {
 }
 
 #[inline]
-fn offset_sq(file: i8, rank: i8, df: i8, dr: i8) -> Option<Square> {
+const fn offset_sq(file: i8, rank: i8, df: i8, dr: i8) -> Option<Square> {
     let nf = file + df;
     let nr = rank + dr;
     if nf >= 0 && nr >= 0 {
@@ -247,7 +304,7 @@ fn offset_sq(file: i8, rank: i8, df: i8, dr: i8) -> Option<Square> {
 
 #[inline]
 pub fn rook_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
-    let t = &*TABLES;
+    let t = &TABLES;
     let r = sq.rank() as usize;
     let f = sq.file() as usize;
     let rank_shift = (r * FILES as usize) as u32;
@@ -263,7 +320,7 @@ pub fn rook_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
 
 #[inline]
 pub fn cannon_capture_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
-    let t = &*TABLES;
+    let t = &TABLES;
     let r = sq.rank() as usize;
     let f = sq.file() as usize;
     let rank_shift = (r * FILES as usize) as u32;
@@ -279,7 +336,7 @@ pub fn cannon_capture_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> 
 
 #[inline]
 pub fn knight_attacks(sq: Square, occ: Bitboard) -> Bitboard {
-    let t = &*TABLES;
+    let t = &TABLES;
     let idx = sq.index();
     let len = t.knight_len[idx] as usize;
     let mut out = Bitboard::EMPTY;
@@ -293,7 +350,7 @@ pub fn knight_attacks(sq: Square, occ: Bitboard) -> Bitboard {
 
 #[inline]
 pub fn knight_attackers_to(sq: Square, occ: Bitboard) -> Bitboard {
-    let t = &*TABLES;
+    let t = &TABLES;
     let idx = sq.index();
     let len = t.knight_rev_len[idx] as usize;
     let mut out = Bitboard::EMPTY;
@@ -307,7 +364,7 @@ pub fn knight_attackers_to(sq: Square, occ: Bitboard) -> Bitboard {
 
 #[inline]
 pub fn elephant_attacks(sq: Square, occ: Bitboard) -> Bitboard {
-    let t = &*TABLES;
+    let t = &TABLES;
     let idx = sq.index();
     let len = t.elephant_len[idx] as usize;
     let mut out = Bitboard::EMPTY;

@@ -358,35 +358,70 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
 }
 
 fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let mut name_parts = Vec::new();
-    let mut value_parts = Vec::new();
-    let mut mode = 0u8;
-
-    for &tok in tokens.iter().skip(1) {
-        if tok.eq_ignore_ascii_case("name") && mode == 0 {
-            mode = 1;
-            continue;
-        }
-        if tok.eq_ignore_ascii_case("value") && mode == 1 {
-            mode = 2;
-            continue;
-        }
-        match mode {
-            1 => name_parts.push(tok),
-            2 => value_parts.push(tok),
-            _ => {}
-        }
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("setoption").map(str::trim_start) else {
+        return;
+    };
+    if rest.is_empty() {
+        return;
     }
 
-    let (name, value) = if mode == 0 && tokens.len() >= 2 {
-        // UCCI shorthand syntax: `setoption <option_name> [value]`
-        (tokens[1].to_ascii_lowercase(), tokens[2..].join(" "))
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut tok_start: Option<usize> = None;
+    for (idx, ch) in rest.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = tok_start.take() {
+                spans.push((start, idx, &rest[start..idx]));
+            }
+        } else if tok_start.is_none() {
+            tok_start = Some(idx);
+        }
+    }
+    if let Some(start) = tok_start {
+        spans.push((start, rest.len(), &rest[start..]));
+    }
+    if spans.is_empty() {
+        return;
+    }
+
+    let (name, value) = if spans[0].2.eq_ignore_ascii_case("name") {
+        if let Some(val_pos) = spans
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, s)| s.2.eq_ignore_ascii_case("value"))
+            .map(|(idx, _)| idx)
+        {
+            let name = spans[1..val_pos]
+                .iter()
+                .map(|s| s.2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            let value = if val_pos + 1 < spans.len() {
+                rest[spans[val_pos + 1].0..].trim_end().to_string()
+            } else {
+                String::new()
+            };
+            (name, value)
+        } else {
+            let name = spans[1..]
+                .iter()
+                .map(|s| s.2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            (name, String::new())
+        }
     } else {
-        (
-            name_parts.join(" ").to_ascii_lowercase(),
-            value_parts.join(" "),
-        )
+        // UCCI shorthand syntax: `setoption <option_name> [value]`
+        let name = spans[0].2.to_ascii_lowercase();
+        let value = if spans.len() >= 2 {
+            rest[spans[1].0..].trim_end().to_string()
+        } else {
+            String::new()
+        };
+        (name, value)
     };
 
     match name.as_str() {
@@ -630,4 +665,24 @@ fn parse_go(line: &str, side: Color) -> SearchLimits {
         limits.infinite = true;
     }
     limits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setoption_preserves_consecutive_spaces_in_paths() {
+        let (tx, rx) = mpsc::channel();
+        handle_setoption(
+            "setoption name EvalFile value /tmp/dir  with  spaces/net.xqnn",
+            &tx,
+        );
+        match rx.try_recv().unwrap() {
+            WorkerCmd::SetEvalFile(path) => {
+                assert_eq!(path, "/tmp/dir  with  spaces/net.xqnn");
+            }
+            _ => panic!("expected SetEvalFile"),
+        }
+    }
 }

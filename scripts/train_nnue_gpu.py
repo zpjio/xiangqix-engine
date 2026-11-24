@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PyTorch CUDA / MPS / CPU GPU Trainer for XiangqiX `.xqnn` v3 HalfKA SCReLU NNUE
+PyTorch CUDA / MPS / CPU GPU Trainer for XiangqiX `.xqnn` v1 HalfKA SCReLU NNUE
 (`7560 -> 256x2 -> 8`, 6 king buckets with horizontal symmetry × 8 piece-count output buckets).
 
 Supports:
@@ -8,7 +8,7 @@ Supports:
   - 2-column outcome datasets:      `<fen> | <red_result>`
   - Optional two-stage λ annealing (`--lambda` -> `--lambda-end`)
 
-Exports checksum-verified `.xqnn` v3 binary weights (`3,879,500` bytes) directly loadable
+Exports checksum-verified `.xqnn` v1 binary weights (`3,879,500` bytes) directly loadable
 by `xiangqix-engine`.
 """
 
@@ -45,8 +45,8 @@ QA = 255
 QB = 64
 EVAL_SCALE = 400
 XQNN_MAGIC = b"XQNN"
-XQNN_VERSION = 3
-XQNN_V3_FILE_LEN = 3_879_500
+XQNN_VERSION = 1
+XQNN_V1_FILE_LEN = 3_879_500
 
 PIECE_TO_IDX = {
     "K": 0,
@@ -84,6 +84,10 @@ def flip_horizontal(sq: int) -> int:
 
 
 def king_bucket_and_mirror(perspective: int, own_king_sq: int) -> Tuple[int, bool]:
+    # NOTE: `own_king_sq` here is an ENGINE-rank index (rank 0 = red bottom, from
+    # parse_fen_pieces' `rank = 9 - fen_row`), NOT a FEN row. Kings always sit on
+    # palace ranks 0-2 after vertical orientation, so `r = rank` is already in
+    # 0..=2 and matches the engine's king_bucket_and_mirror exactly.
     rel_ksq = own_king_sq if perspective == 0 else flip_vertical(own_king_sq)
     r = rel_ksq // 9
     if r > 2:
@@ -290,7 +294,7 @@ def clamp_to_i16(arr: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(arr), -32768, 32767).astype("<i2")
 
 
-def export_xqnn_v3(model: HalfKaScreluNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
+def export_xqnn_v1(model: HalfKaScreluNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
     with torch.no_grad():
         l1_b_f = model.l1_bias.detach().cpu().numpy().clip(-120.0, 120.0)
         l1_w_f = model.ft.weight[:NUM_FEATURES].detach().cpu().numpy().clip(-120.0, 120.0)
@@ -326,7 +330,7 @@ def export_xqnn_v3(model: HalfKaScreluNet, out_path: pathlib.Path) -> Tuple[np.n
     )
     checksum = fnv1a_64(payload)
     blob = payload + struct.pack("<Q", checksum)
-    assert len(blob) == XQNN_V3_FILE_LEN, f"unexpected size {len(blob)}"
+    assert len(blob) == XQNN_V1_FILE_LEN, f"unexpected size {len(blob)}"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
@@ -373,9 +377,9 @@ def select_device(req: str) -> torch.device:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="XiangqiX .xqnn v3 HalfKA SCReLU PyTorch trainer")
+    p = argparse.ArgumentParser(description="XiangqiX .xqnn v1 HalfKA SCReLU PyTorch trainer")
     p.add_argument("--data", nargs="+", required=True, help="One or more EPD dataset files")
-    p.add_argument("--out", required=True, help="Output .xqnn v3 file path")
+    p.add_argument("--out", required=True, help="Output .xqnn v1 file path")
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=16384)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -386,6 +390,11 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=-1.0,
         help="Optional cosine/linear target λ at final epoch (negative keeps constant --lambda)",
+    )
+    p.add_argument(
+        "--balance-buckets",
+        action="store_true",
+        help="Inverse-frequency sqrt-damped loss weighting across output buckets",
     )
     p.add_argument("--val-split", type=float, default=0.05)
     p.add_argument("--augment-hflip", action="store_true")
@@ -439,6 +448,15 @@ def main() -> int:
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     train_n = len(ob_train)
 
+    # Optional inverse-frequency output-bucket loss weighting (sqrt-damped):
+    # rare output buckets (e.g. low material) otherwise contribute almost
+    # nothing to their l2 layer's gradient at this data scale.
+    bucket_w = None
+    if args.balance_buckets:
+        cnt = torch.bincount(ob_train, minlength=NUM_OUTPUT_BUCKETS).float().clamp(min=1.0)
+        w_b = (train_n / (NUM_OUTPUT_BUCKETS * cnt)) ** 0.5
+        bucket_w = (w_b / w_b.mean()).to(device=device)
+
     for epoch in range(1, args.epochs + 1):
         if args.lambda_end >= 0.0 and args.epochs > 1:
             frac = (epoch - 1) / (args.epochs - 1)
@@ -463,7 +481,11 @@ def main() -> int:
 
             optimizer.zero_grad(set_to_none=True)
             pred = model(ub, tb, obb)
-            loss = F.mse_loss(pred, yb)
+            if bucket_w is not None:
+                wb = bucket_w[obb]
+                loss = ((pred - yb) ** 2 * wb).mean()
+            else:
+                loss = F.mse_loss(pred, yb)
             loss.backward()
             optimizer.step()
 
@@ -519,7 +541,7 @@ def main() -> int:
 
     model.load_state_dict(best_state)
     out_path = pathlib.Path(args.out)
-    q_params = export_xqnn_v3(model, out_path)
+    q_params = export_xqnn_v1(model, out_path)
     l1_b_q, l1_w_q, l2_u_q, l2_t_q, l2_b_q = q_params
 
     sample_check = us_np[: min(4096, n)]
@@ -529,7 +551,7 @@ def main() -> int:
         acc = l1_b_q.astype(np.int32) + l1_w_q[feats].sum(axis=0, dtype=np.int32)
         max_acc = max(max_acc, int(np.max(np.abs(acc))))
     print(
-        f"exported {out_path} ({XQNN_V3_FILE_LEN} bytes, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)",
+        f"exported {out_path} ({XQNN_V1_FILE_LEN} bytes, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)",
         flush=True,
     )
 
