@@ -6,7 +6,9 @@ PyTorch CUDA / MPS / CPU GPU Trainer for XiangqiX `.xqnn` v1 HalfKA SCReLU NNUE
 Supports:
   - 3-column distillation datasets: `<fen> | <red_cp> | <red_result>`
   - 2-column outcome datasets:      `<fen> | <red_result>`
-  - Optional two-stage λ annealing (`--lambda` -> `--lambda-end`)
+  - Chunked NumPy parsing + binary `.npz` dataset cache (`--cache`)
+  - Leak-free block train/val split with train-only horizontal-flip augmentation
+  - Dynamic `--teacher-scale`, `--loss-power`, `--ft-wd`, `--gpu-resident`, and checkpointing
 
 Exports checksum-verified `.xqnn` v1 binary weights (`3,879,500` bytes) directly loadable
 by `xiangqix-engine`.
@@ -22,7 +24,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, TextIO, Tuple
 
 try:
     import numpy as np
@@ -169,15 +171,54 @@ def encode_position(
     return black_feats, red_feats
 
 
-def parse_dataset(
-    paths: List[pathlib.Path], eval_scale: float, augment_hflip: bool
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    us_rows: List[List[int]] = []
-    them_rows: List[List[int]] = []
-    buckets: List[int] = []
-    teacher_wdls: List[float] = []
-    stm_results: List[float] = []
-    has_cp_flags: List[bool] = []
+def parse_dataset_raw(
+    paths: List[pathlib.Path],
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Parses EPD files in chunks into compact NumPy arrays including hflip variants."""
+    chunk = 262_144
+    us_chunks: List[np.ndarray] = []
+    them_chunks: List[np.ndarray] = []
+    us_flip_chunks: List[np.ndarray] = []
+    them_flip_chunks: List[np.ndarray] = []
+    has_flip_chunks: List[np.ndarray] = []
+    ob_chunks: List[np.ndarray] = []
+    stm_cp_chunks: List[np.ndarray] = []
+    stm_res_chunks: List[np.ndarray] = []
+    has_cp_chunks: List[np.ndarray] = []
+
+    c_us = np.full((chunk, 32), NUM_FEATURES, dtype=np.int16)
+    c_them = np.full((chunk, 32), NUM_FEATURES, dtype=np.int16)
+    c_us_f = np.full((chunk, 32), NUM_FEATURES, dtype=np.int16)
+    c_them_f = np.full((chunk, 32), NUM_FEATURES, dtype=np.int16)
+    c_has_f = np.zeros(chunk, dtype=np.bool_)
+    c_ob = np.zeros(chunk, dtype=np.uint8)
+    c_cp = np.zeros(chunk, dtype=np.float32)
+    c_res = np.zeros(chunk, dtype=np.float32)
+    c_has_cp = np.zeros(chunk, dtype=np.bool_)
+    pos = 0
+
+    def flush_chunk(count: int) -> None:
+        if count <= 0:
+            return
+        us_chunks.append(c_us[:count].copy())
+        them_chunks.append(c_them[:count].copy())
+        us_flip_chunks.append(c_us_f[:count].copy())
+        them_flip_chunks.append(c_them_f[:count].copy())
+        has_flip_chunks.append(c_has_f[:count].copy())
+        ob_chunks.append(c_ob[:count].copy())
+        stm_cp_chunks.append(c_cp[:count].copy())
+        stm_res_chunks.append(c_res[:count].copy())
+        has_cp_chunks.append(c_has_cp[:count].copy())
 
     for p in paths:
         with p.open("r", encoding="utf-8") as fp:
@@ -199,71 +240,138 @@ def parse_dataset(
                         red_res = float(cols[2])
                         stm_cp = red_cp if stm == 0 else -red_cp
                         stm_res = red_res if stm == 0 else (1.0 - red_res)
-                        teacher_wdl = 1.0 / (
-                            1.0 + math.exp(-max(-20.0, min(20.0, stm_cp / eval_scale)))
-                        )
                         has_cp = True
                     else:
                         red_res = float(cols[1])
                         stm_res = red_res if stm == 0 else (1.0 - red_res)
-                        teacher_wdl = stm_res
+                        stm_cp = 0.0
                         has_cp = False
                 except ValueError:
                     continue
 
                 ob = output_bucket_from_pieces(len(pieces))
                 uf, tf = encode_position(stm, r_ksq, b_ksq, pieces)
-                us_rows.append(uf)
-                them_rows.append(tf)
-                buckets.append(ob)
-                teacher_wdls.append(teacher_wdl)
-                stm_results.append(stm_res)
-                has_cp_flags.append(has_cp)
+                m = len(uf)
+                c_us[pos, :m] = uf
+                c_them[pos, :m] = tf
+                c_ob[pos] = ob
+                c_cp[pos] = stm_cp
+                c_res[pos] = stm_res
+                c_has_cp[pos] = has_cp
 
-                if augment_hflip:
-                    flipped_pieces = [(pc, flip_horizontal(sq)) for pc, sq in pieces]
-                    f_uf, f_tf = encode_position(
-                        stm, flip_horizontal(r_ksq), flip_horizontal(b_ksq), flipped_pieces
-                    )
-                    if f_uf != uf or f_tf != tf:
-                        us_rows.append(f_uf)
-                        them_rows.append(f_tf)
-                        buckets.append(ob)
-                        teacher_wdls.append(teacher_wdl)
-                        stm_results.append(stm_res)
-                        has_cp_flags.append(has_cp)
+                flipped_pieces = [(pc, flip_horizontal(sq)) for pc, sq in pieces]
+                f_uf, f_tf = encode_position(
+                    stm, flip_horizontal(r_ksq), flip_horizontal(b_ksq), flipped_pieces
+                )
+                if f_uf != uf or f_tf != tf:
+                    c_us_f[pos, :m] = f_uf
+                    c_them_f[pos, :m] = f_tf
+                    c_has_f[pos] = True
+                else:
+                    c_has_f[pos] = False
 
-    n = len(buckets)
-    if n == 0:
+                pos += 1
+                if pos == chunk:
+                    flush_chunk(pos)
+                    c_us.fill(NUM_FEATURES)
+                    c_them.fill(NUM_FEATURES)
+                    c_us_f.fill(NUM_FEATURES)
+                    c_them_f.fill(NUM_FEATURES)
+                    pos = 0
+
+    flush_chunk(pos)
+    if not ob_chunks:
         raise RuntimeError("no valid samples loaded")
 
-    us_arr = np.full((n, 32), NUM_FEATURES, dtype=np.uint16)
-    them_arr = np.full((n, 32), NUM_FEATURES, dtype=np.uint16)
-    for i, (u, t) in enumerate(zip(us_rows, them_rows)):
-        us_arr[i, : len(u)] = u
-        them_arr[i, : len(t)] = t
-
     return (
-        us_arr,
-        them_arr,
-        np.asarray(buckets, dtype=np.uint8),
-        np.asarray(teacher_wdls, dtype=np.float32),
-        np.asarray(stm_results, dtype=np.float32),
-        np.asarray(has_cp_flags, dtype=np.bool_),
+        np.concatenate(us_chunks, axis=0),
+        np.concatenate(them_chunks, axis=0),
+        np.concatenate(us_flip_chunks, axis=0),
+        np.concatenate(them_flip_chunks, axis=0),
+        np.concatenate(has_flip_chunks, axis=0),
+        np.concatenate(ob_chunks, axis=0),
+        np.concatenate(stm_cp_chunks, axis=0),
+        np.concatenate(stm_res_chunks, axis=0),
+        np.concatenate(has_cp_chunks, axis=0),
     )
 
 
+def load_or_cache_raw(
+    data_paths: List[pathlib.Path], cache_path: Optional[pathlib.Path]
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    str,
+]:
+    if cache_path is not None and cache_path.exists():
+        with np.load(cache_path) as z:
+            return (
+                z["us"],
+                z["them"],
+                z["us_flip"],
+                z["them_flip"],
+                z["has_flip"],
+                z["ob"],
+                z["stm_cp"],
+                z["stm_res"],
+                z["has_cp"],
+                f"cache:{cache_path}",
+            )
+
+    if not data_paths:
+        raise RuntimeError("no --data files provided and --cache does not exist")
+
+    arrays = parse_dataset_raw(data_paths)
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            cache_path,
+            us=arrays[0],
+            them=arrays[1],
+            us_flip=arrays[2],
+            them_flip=arrays[3],
+            has_flip=arrays[4],
+            ob=arrays[5],
+            stm_cp=arrays[6],
+            stm_res=arrays[7],
+            has_cp=arrays[8],
+        )
+    return (*arrays, "epd")
+
+
 class HalfKaScreluNet(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, use_factorizer: bool = False) -> None:
         super().__init__()
         self.ft = nn.EmbeddingBag(NUM_FEATURES + 1, L1_SIZE, mode="sum", padding_idx=NUM_FEATURES)
+        self.ft_shared: Optional[nn.EmbeddingBag] = (
+            nn.EmbeddingBag(
+                FEATURES_PER_BUCKET + 1,
+                L1_SIZE,
+                mode="sum",
+                padding_idx=FEATURES_PER_BUCKET,
+            )
+            if use_factorizer
+            else None
+        )
         self.l1_bias = nn.Parameter(torch.zeros(L1_SIZE))
         self.l2_us = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, L1_SIZE))
         self.l2_them = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, L1_SIZE))
         self.l2_bias = nn.Parameter(torch.zeros(NUM_OUTPUT_BUCKETS))
 
         with torch.no_grad():
-            nn.init.uniform_(self.ft.weight[:NUM_FEATURES], -0.08, 0.08)
+            if self.ft_shared is not None:
+                nn.init.normal_(self.ft.weight[:NUM_FEATURES], mean=0.0, std=0.005)
+                nn.init.normal_(self.ft_shared.weight[:FEATURES_PER_BUCKET], mean=0.0, std=0.01)
+                self.ft_shared.weight[FEATURES_PER_BUCKET].zero_()
+            else:
+                nn.init.uniform_(self.ft.weight[:NUM_FEATURES], -0.08, 0.08)
             self.ft.weight[NUM_FEATURES].zero_()
             nn.init.uniform_(self.l2_us, -0.08, 0.08)
             nn.init.uniform_(self.l2_them, -0.08, 0.08)
@@ -273,6 +381,11 @@ class HalfKaScreluNet(nn.Module):
     ) -> torch.Tensor:
         u_acc = self.ft(us_idx) + self.l1_bias
         t_acc = self.ft(them_idx) + self.l1_bias
+        if self.ft_shared is not None:
+            u_base = torch.where(us_idx < NUM_FEATURES, us_idx % FEATURES_PER_BUCKET, FEATURES_PER_BUCKET)
+            t_base = torch.where(them_idx < NUM_FEATURES, them_idx % FEATURES_PER_BUCKET, FEATURES_PER_BUCKET)
+            u_acc = u_acc + self.ft_shared(u_base)
+            t_acc = t_acc + self.ft_shared(t_base)
         u_act = torch.clamp(u_acc, 0.0, 1.0).square()
         t_act = torch.clamp(t_acc, 0.0, 1.0).square()
         wu = self.l2_us[buckets]
@@ -297,7 +410,11 @@ def clamp_to_i16(arr: np.ndarray) -> np.ndarray:
 def export_xqnn_v1(model: HalfKaScreluNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
     with torch.no_grad():
         l1_b_f = model.l1_bias.detach().cpu().numpy().clip(-120.0, 120.0)
-        l1_w_f = model.ft.weight[:NUM_FEATURES].detach().cpu().numpy().clip(-120.0, 120.0)
+        l1_w_f = model.ft.weight[:NUM_FEATURES].detach().cpu().numpy()
+        if model.ft_shared is not None:
+            shared_w = model.ft_shared.weight[:FEATURES_PER_BUCKET].detach().cpu().numpy()
+            l1_w_f = l1_w_f + np.tile(shared_w, (NUM_BUCKETS, 1))
+        l1_w_f = l1_w_f.clip(-120.0, 120.0)
         l2_u_f = model.l2_us.detach().cpu().numpy().clip(-400.0, 400.0)
         l2_t_f = model.l2_them.detach().cpu().numpy().clip(-400.0, 400.0)
         l2_b_f = model.l2_bias.detach().cpu().numpy()
@@ -378,12 +495,19 @@ def select_device(req: str) -> torch.device:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="XiangqiX .xqnn v1 HalfKA SCReLU PyTorch trainer")
-    p.add_argument("--data", nargs="+", required=True, help="One or more EPD dataset files")
+    p.add_argument("--data", nargs="*", default=[], help="One or more EPD dataset files")
+    p.add_argument("--cache", default="", help="Optional .npz cache path (load if exists, else build)")
     p.add_argument("--out", required=True, help="Output .xqnn v1 file path")
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=16384)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument(
+        "--ft-wd",
+        type=float,
+        default=-1.0,
+        help="Optional separate weight decay for EmbeddingBag ft layer (<0 uses --weight-decay)",
+    )
     p.add_argument("--lambda", dest="lam", type=float, default=0.75, help="Initial teacher WDL mix")
     p.add_argument(
         "--lambda-end",
@@ -392,15 +516,46 @@ def parse_args() -> argparse.Namespace:
         help="Optional cosine/linear target λ at final epoch (negative keeps constant --lambda)",
     )
     p.add_argument(
+        "--teacher-scale",
+        type=float,
+        default=float(EVAL_SCALE),
+        help="Sigmoid scale K mapping stm_cp -> teacher WDL (export header stays EVAL_SCALE=400)",
+    )
+    p.add_argument(
+        "--loss-power",
+        type=float,
+        default=2.0,
+        help="Exponent p in |pred - target|^p loss (2.0 = standard MSE)",
+    )
+    p.add_argument(
         "--balance-buckets",
         action="store_true",
         help="Inverse-frequency sqrt-damped loss weighting across output buckets",
     )
     p.add_argument("--val-split", type=float, default=0.05)
     p.add_argument("--augment-hflip", action="store_true")
+    p.add_argument(
+        "--gpu-resident",
+        action="store_true",
+        help="Keep training tensors resident on target device for maximum throughput",
+    )
+    p.add_argument(
+        "--factorizer",
+        action="store_true",
+        help="Train with shared HalfKA base feature factorizer folded into ft on export",
+    )
+    p.add_argument(
+        "--swa-epochs",
+        type=int,
+        default=0,
+        help="Average model weights over the last K epochs and keep if val_mse improves",
+    )
+    p.add_argument("--resume", default="", help="Optional .pt state_dict checkpoint to resume/fine-tune")
+    p.add_argument("--checkpoint-out", default="", help="Optional .pt path to save best model state_dict")
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--verify-bin", default="", help="Optional xiangqix-engine binary for eval parity")
+    p.add_argument("--log-file", default="", help="Optional log file path")
     return p.parse_args()
 
 
@@ -410,110 +565,321 @@ def main() -> int:
     np.random.seed(args.seed)
     device = select_device(args.device)
 
-    data_paths = [pathlib.Path(d) for d in args.data]
-    t0 = time.time()
-    us_np, them_np, ob_np, wdl_np, res_np, has_cp_np = parse_dataset(
-        data_paths, float(EVAL_SCALE), args.augment_hflip
-    )
-    n = len(ob_np)
-    print(f"loaded {n:,} samples in {time.time() - t0:.2f}s (device={device})", flush=True)
+    log_fp: Optional[TextIO] = None
+    if args.log_file:
+        lp = pathlib.Path(args.log_file)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        log_fp = lp.open("w", encoding="utf-8")
 
-    perm = np.random.permutation(n)
-    val_n = min(max(int(n * args.val_split), 1), max(n // 5, 1)) if n >= 20 else 0
-    val_idx = perm[:val_n]
-    train_idx = perm[val_n:]
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+        if log_fp is not None:
+            log_fp.write(msg + "\n")
+            log_fp.flush()
 
-    us_train = torch.from_numpy(us_np[train_idx].astype(np.int32))
-    them_train = torch.from_numpy(them_np[train_idx].astype(np.int32))
-    ob_train = torch.from_numpy(ob_np[train_idx])
-    wdl_train = torch.from_numpy(wdl_np[train_idx])
-    res_train = torch.from_numpy(res_np[train_idx])
-    has_cp_train = torch.from_numpy(has_cp_np[train_idx])
+    try:
+        data_paths = [pathlib.Path(d) for d in args.data]
+        cache_path = pathlib.Path(args.cache) if args.cache else None
 
-    us_val = torch.from_numpy(us_np[val_idx].astype(np.int32)) if val_n > 0 else None
-    them_val = torch.from_numpy(them_np[val_idx].astype(np.int32)) if val_n > 0 else None
-    ob_val = torch.from_numpy(ob_np[val_idx]) if val_n > 0 else None
-    wdl_val = torch.from_numpy(wdl_np[val_idx]) if val_n > 0 else None
-    res_val = torch.from_numpy(res_np[val_idx]) if val_n > 0 else None
-    has_cp_val = torch.from_numpy(has_cp_np[val_idx]) if val_n > 0 else None
+        t0 = time.time()
+        (
+            us_raw,
+            them_raw,
+            us_flip,
+            them_flip,
+            has_flip_raw,
+            ob_raw,
+            stm_cp_raw,
+            stm_res_raw,
+            has_cp_raw,
+            src_tag,
+        ) = load_or_cache_raw(data_paths, cache_path)
+        n = len(ob_raw)
 
-    model = HalfKaScreluNet().to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.02
-    )
+        z_cp = np.clip(stm_cp_raw.astype(np.float64) / args.teacher_scale, -20.0, 20.0)
+        wdl_raw = np.where(has_cp_raw, 1.0 / (1.0 + np.exp(-z_cp)), stm_res_raw).astype(np.float32)
 
-    lam_eval = args.lambda_end if args.lambda_end >= 0.0 else args.lam
-    best_val = float("inf")
-    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-    train_n = len(ob_train)
-
-    # Optional inverse-frequency output-bucket loss weighting (sqrt-damped):
-    # rare output buckets (e.g. low material) otherwise contribute almost
-    # nothing to their l2 layer's gradient at this data scale.
-    bucket_w = None
-    if args.balance_buckets:
-        cnt = torch.bincount(ob_train, minlength=NUM_OUTPUT_BUCKETS).float().clamp(min=1.0)
-        w_b = (train_n / (NUM_OUTPUT_BUCKETS * cnt)) ** 0.5
-        bucket_w = (w_b / w_b.mean()).to(device=device)
-
-    for epoch in range(1, args.epochs + 1):
-        if args.lambda_end >= 0.0 and args.epochs > 1:
-            frac = (epoch - 1) / (args.epochs - 1)
-            lam_t = args.lam + frac * (args.lambda_end - args.lam)
+        # Leak-free train/val split on raw positions (contiguous 64-sample blocks)
+        if n < 20 or args.val_split <= 0.0:
+            val_mask = np.zeros(n, dtype=np.bool_)
+        elif n < 320:
+            perm = np.random.default_rng(args.seed).permutation(n)
+            val_n_tmp = min(max(int(n * args.val_split), 1), max(n // 5, 1))
+            val_mask = np.zeros(n, dtype=np.bool_)
+            val_mask[perm[:val_n_tmp]] = True
         else:
-            lam_t = args.lam
+            block_size = 64
+            num_blocks = (n + block_size - 1) // block_size
+            val_blocks_n = min(max(int(round(num_blocks * args.val_split)), 1), num_blocks // 5)
+            perm_blocks = np.random.default_rng(args.seed).permutation(num_blocks)
+            val_block_mask = np.zeros(num_blocks, dtype=np.bool_)
+            val_block_mask[perm_blocks[:val_blocks_n]] = True
+            val_mask = val_block_mask[np.arange(n) // block_size]
 
-        model.train()
-        order = torch.randperm(train_n)
-        train_loss_sum = 0.0
-        steps = 0
+        train_mask = ~val_mask
+        val_n = int(np.sum(val_mask))
 
-        for start in range(0, train_n, args.batch_size):
-            b = order[start : start + args.batch_size]
-            ub = us_train[b].to(device=device, dtype=torch.long, non_blocking=True)
-            tb = them_train[b].to(device=device, dtype=torch.long, non_blocking=True)
-            obb = ob_train[b].to(device=device, dtype=torch.long, non_blocking=True)
-            wdl_b = wdl_train[b].to(device=device, non_blocking=True)
-            res_b = res_train[b].to(device=device, non_blocking=True)
-            hcp_b = has_cp_train[b].to(device=device, non_blocking=True)
-            yb = torch.where(hcp_b, lam_t * wdl_b + (1.0 - lam_t) * res_b, res_b)
+        us_val_np = us_raw[val_mask]
+        them_val_np = them_raw[val_mask]
+        ob_val_np = ob_raw[val_mask]
+        wdl_val_np = wdl_raw[val_mask]
+        res_val_np = stm_res_raw[val_mask]
+        hcp_val_np = has_cp_raw[val_mask]
 
-            optimizer.zero_grad(set_to_none=True)
-            pred = model(ub, tb, obb)
-            if bucket_w is not None:
-                wb = bucket_w[obb]
-                loss = ((pred - yb) ** 2 * wb).mean()
-            else:
-                loss = F.mse_loss(pred, yb)
-            loss.backward()
-            optimizer.step()
+        if args.augment_hflip:
+            flip_mask = train_mask & has_flip_raw
+            us_train_np = np.concatenate([us_raw[train_mask], us_flip[flip_mask]], axis=0)
+            them_train_np = np.concatenate([them_raw[train_mask], them_flip[flip_mask]], axis=0)
+            ob_train_np = np.concatenate([ob_raw[train_mask], ob_raw[flip_mask]], axis=0)
+            wdl_train_np = np.concatenate([wdl_raw[train_mask], wdl_raw[flip_mask]], axis=0)
+            res_train_np = np.concatenate([stm_res_raw[train_mask], stm_res_raw[flip_mask]], axis=0)
+            hcp_train_np = np.concatenate([has_cp_raw[train_mask], has_cp_raw[flip_mask]], axis=0)
+        else:
+            us_train_np = us_raw[train_mask]
+            them_train_np = them_raw[train_mask]
+            ob_train_np = ob_raw[train_mask]
+            wdl_train_np = wdl_raw[train_mask]
+            res_train_np = stm_res_raw[train_mask]
+            hcp_train_np = has_cp_raw[train_mask]
 
-            with torch.no_grad():
-                model.ft.weight[:NUM_FEATURES].clamp_(-120.0, 120.0)
-                model.ft.weight[NUM_FEATURES].zero_()
-                model.l1_bias.clamp_(-120.0, 120.0)
-                model.l2_us.clamp_(-400.0, 400.0)
-                model.l2_them.clamp_(-400.0, 400.0)
+        sample_check = us_train_np[: min(4096, len(us_train_np))].copy()
+        del us_raw, them_raw, us_flip, them_flip, has_flip_raw, ob_raw, stm_cp_raw, stm_res_raw, has_cp_raw, wdl_raw
 
-            train_loss_sum += float(loss.item()) * len(b)
-            steps += len(b)
+        train_n = len(ob_train_np)
+        log(
+            f"loaded raw={n:,} train={train_n:,} val={val_n:,} source={src_tag} "
+            f"in {time.time() - t0:.2f}s (device={device}, ts={args.teacher_scale}, "
+            f"loss_p={args.loss_power}, gpu_res={args.gpu_resident}, "
+            f"factorizer={args.factorizer}, swa={args.swa_epochs})"
+        )
 
-        scheduler.step()
-        train_mse = train_loss_sum / max(1, steps)
+        us_train = torch.from_numpy(us_train_np)
+        them_train = torch.from_numpy(them_train_np)
+        ob_train = torch.from_numpy(ob_train_np)
+        wdl_train = torch.from_numpy(wdl_train_np)
+        res_train = torch.from_numpy(res_train_np)
+        has_cp_train = torch.from_numpy(hcp_train_np)
 
-        val_mse = train_mse
-        if (
-            val_n > 0
-            and us_val is not None
-            and them_val is not None
-            and ob_val is not None
-            and wdl_val is not None
-            and res_val is not None
-            and has_cp_val is not None
-        ):
+        us_val = torch.from_numpy(us_val_np) if val_n > 0 else None
+        them_val = torch.from_numpy(them_val_np) if val_n > 0 else None
+        ob_val = torch.from_numpy(ob_val_np) if val_n > 0 else None
+        wdl_val = torch.from_numpy(wdl_val_np) if val_n > 0 else None
+        res_val = torch.from_numpy(res_val_np) if val_n > 0 else None
+        has_cp_val = torch.from_numpy(hcp_val_np) if val_n > 0 else None
+
+        if args.gpu_resident and device.type != "cpu":
+            us_train = us_train.to(device)
+            them_train = them_train.to(device)
+            ob_train = ob_train.to(device)
+            wdl_train = wdl_train.to(device)
+            res_train = res_train.to(device)
+            has_cp_train = has_cp_train.to(device)
+            if val_n > 0 and us_val is not None:
+                us_val = us_val.to(device)
+                them_val = them_val.to(device)
+                ob_val = ob_val.to(device)
+                wdl_val = wdl_val.to(device)
+                res_val = res_val.to(device)
+                has_cp_val = has_cp_val.to(device)
+
+        model = HalfKaScreluNet(use_factorizer=args.factorizer).to(device)
+        if args.resume:
+            try:
+                state = torch.load(args.resume, map_location="cpu", weights_only=True)
+            except TypeError:
+                state = torch.load(args.resume, map_location="cpu")
+            model.load_state_dict(state)
+            log(f"resumed weights from {args.resume}")
+
+        if args.ft_wd >= 0.0:
+            ft_params = [
+                p
+                for name, p in model.named_parameters()
+                if name.startswith("ft.") or name.startswith("ft_shared.")
+            ]
+            other_params = [
+                p
+                for name, p in model.named_parameters()
+                if not (name.startswith("ft.") or name.startswith("ft_shared."))
+            ]
+            param_groups = [
+                {"params": ft_params, "weight_decay": args.ft_wd},
+                {"params": other_params, "weight_decay": args.weight_decay},
+            ]
+        else:
+            param_groups = model.parameters()
+
+        try:
+            optimizer = torch.optim.AdamW(
+                param_groups,
+                lr=args.lr,
+                weight_decay=args.weight_decay,
+                fused=(device.type == "cuda"),
+            )
+        except (TypeError, RuntimeError):
+            optimizer = torch.optim.AdamW(
+                param_groups, lr=args.lr, weight_decay=args.weight_decay
+            )
+
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.02
+        )
+
+        lam_eval = args.lambda_end if args.lambda_end >= 0.0 else args.lam
+        best_val = float("inf")
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+        train_bucket_cnt = torch.bincount(
+            ob_train.cpu().to(torch.long), minlength=NUM_OUTPUT_BUCKETS
+        )
+        bucket_w = None
+        if args.balance_buckets:
+            cnt = train_bucket_cnt.float().clamp(min=1.0)
+            w_b = (train_n / (NUM_OUTPUT_BUCKETS * cnt)) ** 0.5
+            bucket_w = (w_b / w_b.mean()).to(device=device)
+
+        perm_device = device if (args.gpu_resident and device.type != "cpu") else torch.device("cpu")
+
+        def eval_val_mse() -> Optional[float]:
+            if (
+                val_n <= 0
+                or us_val is None
+                or them_val is None
+                or ob_val is None
+                or wdl_val is None
+                or res_val is None
+                or has_cp_val is None
+            ):
+                return None
             model.eval()
             val_loss_sum = 0.0
+            with torch.no_grad():
+                for start in range(0, val_n, args.batch_size):
+                    ub = us_val[start : start + args.batch_size].to(device=device, dtype=torch.long)
+                    tb = them_val[start : start + args.batch_size].to(
+                        device=device, dtype=torch.long
+                    )
+                    obb = ob_val[start : start + args.batch_size].to(
+                        device=device, dtype=torch.long
+                    )
+                    wdl_b = wdl_val[start : start + args.batch_size].to(device=device)
+                    res_b = res_val[start : start + args.batch_size].to(device=device)
+                    hcp_b = has_cp_val[start : start + args.batch_size].to(device=device)
+                    yb = torch.where(hcp_b, lam_eval * wdl_b + (1.0 - lam_eval) * res_b, res_b)
+                    val_loss_sum += float(
+                        F.mse_loss(model(ub, tb, obb), yb, reduction="sum").item()
+                    )
+            return val_loss_sum / val_n
+
+        swa_sum: Optional[dict[str, torch.Tensor]] = None
+        swa_count = 0
+
+        for epoch in range(1, args.epochs + 1):
+            if args.lambda_end >= 0.0 and args.epochs > 1:
+                frac = (epoch - 1) / (args.epochs - 1)
+                lam_t = args.lam + frac * (args.lambda_end - args.lam)
+            else:
+                lam_t = args.lam
+
+            model.train()
+            order = torch.randperm(train_n, device=perm_device)
+            train_loss_sum = 0.0
+            steps = 0
+
+            for start in range(0, train_n, args.batch_size):
+                b = order[start : start + args.batch_size]
+                ub = us_train[b].to(device=device, dtype=torch.long, non_blocking=True)
+                tb = them_train[b].to(device=device, dtype=torch.long, non_blocking=True)
+                obb = ob_train[b].to(device=device, dtype=torch.long, non_blocking=True)
+                wdl_b = wdl_train[b].to(device=device, non_blocking=True)
+                res_b = res_train[b].to(device=device, non_blocking=True)
+                hcp_b = has_cp_train[b].to(device=device, non_blocking=True)
+                yb = torch.where(hcp_b, lam_t * wdl_b + (1.0 - lam_t) * res_b, res_b)
+
+                optimizer.zero_grad(set_to_none=True)
+                pred = model(ub, tb, obb)
+                diff = torch.abs(pred - yb)
+                per_sample = diff.square() if args.loss_power == 2.0 else diff.pow(args.loss_power)
+                if bucket_w is not None:
+                    loss = (per_sample * bucket_w[obb]).mean()
+                else:
+                    loss = per_sample.mean()
+                loss.backward()
+                optimizer.step()
+
+                with torch.no_grad():
+                    model.ft.weight[:NUM_FEATURES].clamp_(-120.0, 120.0)
+                    model.ft.weight[NUM_FEATURES].zero_()
+                    if model.ft_shared is not None:
+                        model.ft_shared.weight[:FEATURES_PER_BUCKET].clamp_(-120.0, 120.0)
+                        model.ft_shared.weight[FEATURES_PER_BUCKET].zero_()
+                    model.l1_bias.clamp_(-120.0, 120.0)
+                    model.l2_us.clamp_(-400.0, 400.0)
+                    model.l2_them.clamp_(-400.0, 400.0)
+
+                train_loss_sum += float(loss.item()) * len(b)
+                steps += len(b)
+
+            scheduler.step()
+            train_loss = train_loss_sum / max(1, steps)
+
+            measured_val = eval_val_mse()
+            val_mse = measured_val if measured_val is not None else train_loss
+
+            if val_mse <= best_val:
+                best_val = val_mse
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+            if args.swa_epochs > 0 and epoch > args.epochs - args.swa_epochs:
+                with torch.no_grad():
+                    cur_sd = model.state_dict()
+                    if swa_sum is None:
+                        swa_sum = {
+                            k: v.detach().cpu().to(torch.float64) for k, v in cur_sd.items()
+                        }
+                    else:
+                        for k, v in cur_sd.items():
+                            swa_sum[k] += v.detach().cpu().to(torch.float64)
+                    swa_count += 1
+
+            if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
+                log(
+                    f"epoch {epoch:3d}/{args.epochs} lr={scheduler.get_last_lr()[0]:.6f} "
+                    f"lam={lam_t:.2f} train_loss={train_loss:.6f} val_mse={val_mse:.6f}"
+                )
+
+        if swa_sum is not None and swa_count > 0:
+            swa_state = {k: (v / swa_count).to(best_state[k].dtype) for k, v in swa_sum.items()}
+            model.load_state_dict(swa_state)
+            swa_val = eval_val_mse()
+            if swa_val is not None:
+                log(
+                    f"swa summary ({swa_count} epochs): "
+                    f"swa_val_mse={swa_val:.6f} best_val_mse={best_val:.6f}"
+                )
+                if swa_val <= best_val:
+                    best_val = swa_val
+                    best_state = swa_state
+                    log("selected SWA averaged weights")
+            else:
+                best_state = swa_state
+                log(f"selected SWA averaged weights ({swa_count} epochs)")
+
+        model.load_state_dict(best_state)
+        if args.checkpoint_out:
+            ckpt_p = pathlib.Path(args.checkpoint_out)
+            ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(best_state, ckpt_p)
+            log(f"saved checkpoint {ckpt_p}")
+
+        out_path = pathlib.Path(args.out)
+        q_params = export_xqnn_v1(model, out_path)
+        l1_b_q, l1_w_q, l2_u_q, l2_t_q, l2_b_q = q_params
+
+        if val_n > 0 and us_val is not None and ob_val is not None:
+            model.eval()
+            val_b_sum = np.zeros(NUM_OUTPUT_BUCKETS, dtype=np.float64)
+            val_b_cnt = np.zeros(NUM_OUTPUT_BUCKETS, dtype=np.int64)
             with torch.no_grad():
                 for start in range(0, val_n, args.batch_size):
                     ub = us_val[start : start + args.batch_size].to(device=device, dtype=torch.long)
@@ -525,62 +891,58 @@ def main() -> int:
                     res_b = res_val[start : start + args.batch_size].to(device=device)
                     hcp_b = has_cp_val[start : start + args.batch_size].to(device=device)
                     yb = torch.where(hcp_b, lam_eval * wdl_b + (1.0 - lam_eval) * res_b, res_b)
-                    val_loss_sum += float(F.mse_loss(model(ub, tb, obb), yb, reduction="sum").item())
-            val_mse = val_loss_sum / val_n
-
-        if val_mse <= best_val:
-            best_val = val_mse
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-
-        if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
-            print(
-                f"epoch {epoch:3d}/{args.epochs} lr={scheduler.get_last_lr()[0]:.6f} "
-                f"lam={lam_t:.2f} train_mse={train_mse:.6f} val_mse={val_mse:.6f}",
-                flush=True,
+                    sq_err = (model(ub, tb, obb) - yb).square()
+                    ob_np_b = obb.cpu().numpy()
+                    sq_np_b = sq_err.cpu().numpy()
+                    val_b_sum += np.bincount(ob_np_b, weights=sq_np_b, minlength=NUM_OUTPUT_BUCKETS)
+                    val_b_cnt += np.bincount(ob_np_b, minlength=NUM_OUTPUT_BUCKETS)
+            bucket_line = " ".join(
+                f"b{bi}(tr={int(train_bucket_cnt[bi])},va={int(val_b_cnt[bi])}):"
+                f"{(val_b_sum[bi] / val_b_cnt[bi]):.5f}"
+                if val_b_cnt[bi] > 0
+                else f"b{bi}(tr={int(train_bucket_cnt[bi])},va=0):n/a"
+                for bi in range(NUM_OUTPUT_BUCKETS)
             )
+            log(f"val_mse_by_bucket: {bucket_line}")
 
-    model.load_state_dict(best_state)
-    out_path = pathlib.Path(args.out)
-    q_params = export_xqnn_v1(model, out_path)
-    l1_b_q, l1_w_q, l2_u_q, l2_t_q, l2_b_q = q_params
+        max_acc = 0
+        for row in sample_check:
+            feats = row[row < NUM_FEATURES]
+            acc = l1_b_q.astype(np.int32) + l1_w_q[feats].sum(axis=0, dtype=np.int32)
+            max_acc = max(max_acc, int(np.max(np.abs(acc))))
+        log(
+            f"exported {out_path} ({XQNN_V1_FILE_LEN} bytes, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)"
+        )
 
-    sample_check = us_np[: min(4096, n)]
-    max_acc = 0
-    for row in sample_check:
-        feats = row[row < NUM_FEATURES]
-        acc = l1_b_q.astype(np.int32) + l1_w_q[feats].sum(axis=0, dtype=np.int32)
-        max_acc = max(max_acc, int(np.max(np.abs(acc))))
-    print(
-        f"exported {out_path} ({XQNN_V1_FILE_LEN} bytes, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)",
-        flush=True,
-    )
+        if args.verify_bin:
+            test_fens = [
+                ("startpos", "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"),
+                ("low_mat_bucket0", "4k4/9/9/9/9/9/9/4R4/9/4K4 w - - 0 1"),
+            ]
+            for label, fen in test_fens:
+                py_cp = quantized_eval_fen(fen, l1_b_q, l1_w_q, l2_u_q, l2_t_q, l2_b_q)
+                res = subprocess.run(
+                    [args.verify_bin, "eval", "--evalfile", str(out_path), *fen.split()],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                m = re.search(r"\bnnue_raw=([+-]?\d+)", res.stdout)
+                if m is None:
+                    m = re.search(r"\bcp=(-?\d+)", res.stdout)
+                assert (
+                    "mode=nnue" in res.stdout and m is not None
+                ), f"unexpected eval output on {label}: {res.stdout}"
+                rust_cp = int(m.group(1))
+                log(f"parity check {label}: python_cp={py_cp} rust_cp={rust_cp}")
+                if py_cp != rust_cp:
+                    print(f"warning: quantized eval parity mismatch on {label}!", file=sys.stderr)
+                    return 3
 
-    if args.verify_bin:
-        test_fens = [
-            ("startpos", "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"),
-            ("low_mat_bucket0", "4k4/9/9/9/9/9/9/4R4/9/4K4 w - - 0 1"),
-        ]
-        for label, fen in test_fens:
-            py_cp = quantized_eval_fen(fen, l1_b_q, l1_w_q, l2_u_q, l2_t_q, l2_b_q)
-            res = subprocess.run(
-                [args.verify_bin, "eval", "--evalfile", str(out_path), *fen.split()],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            m = re.search(r"\bnnue_raw=([+-]?\d+)", res.stdout)
-            if m is None:
-                m = re.search(r"\bcp=(-?\d+)", res.stdout)
-            assert (
-                "mode=nnue" in res.stdout and m is not None
-            ), f"unexpected eval output on {label}: {res.stdout}"
-            rust_cp = int(m.group(1))
-            print(f"parity check {label}: python_cp={py_cp} rust_cp={rust_cp}", flush=True)
-            if py_cp != rust_cp:
-                print(f"warning: quantized eval parity mismatch on {label}!", file=sys.stderr)
-                return 3
-
-    return 0
+        return 0
+    finally:
+        if log_fp is not None:
+            log_fp.close()
 
 
 if __name__ == "__main__":

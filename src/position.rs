@@ -30,12 +30,22 @@ pub struct HistoryEntry {
     pub moved: Piece,
 }
 
+#[inline]
+const fn is_struct_kind(kind: PieceKind) -> bool {
+    matches!(
+        kind,
+        PieceKind::Advisor | PieceKind::Elephant | PieceKind::Pawn
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct UndoInfo {
     pub captured: Option<Piece>,
     pub halfmove_clock: u16,
     pub fullmove_number: u16,
     pub hash: u64,
+    pub struct_hash: u64,
+    pub non_pawn_hash: [u64; 2],
     pub mg_pst: [i32; 2],
     pub eg_pst: [i32; 2],
     pub phase: i32,
@@ -53,6 +63,8 @@ pub struct Position {
     pub halfmove_clock: u16,
     pub fullmove_number: u16,
     pub hash: u64,
+    pub struct_hash: u64,
+    pub non_pawn_hash: [u64; 2],
     pub mg_pst: [i32; 2],
     pub eg_pst: [i32; 2],
     pub phase: i32,
@@ -81,6 +93,8 @@ impl Position {
             halfmove_clock: 0,
             fullmove_number: 1,
             hash: 0,
+            struct_hash: 0,
+            non_pawn_hash: [0; 2],
             mg_pst: [0; 2],
             eg_pst: [0; 2],
             phase: 0,
@@ -98,6 +112,15 @@ impl Position {
     }
 
     #[inline]
+    fn xor_split_hash(&mut self, piece: Piece, key: u64) {
+        if is_struct_kind(piece.kind()) {
+            self.struct_hash ^= key;
+        } else {
+            self.non_pawn_hash[piece.color().index()] ^= key;
+        }
+    }
+
+    #[inline]
     fn put_piece(&mut self, sq: Square, piece: Piece) {
         self.board[sq.index()] = Some(piece);
         self.bb_pieces[piece.index()].set_bit(sq);
@@ -105,7 +128,9 @@ impl Position {
         self.bb_colors[c].set_bit(sq);
         self.occ.set_bit(sq);
         self.occ_file.0 |= 1u128 << sq.file_rot_index();
-        self.hash ^= piece_key(piece, sq);
+        let key = piece_key(piece, sq);
+        self.hash ^= key;
+        self.xor_split_hash(piece, key);
         self.mg_pst[c] += pst_mg(piece, sq);
         self.eg_pst[c] += pst_eg(piece, sq);
         self.phase += PIECE_PHASE[piece.kind().index()];
@@ -123,7 +148,9 @@ impl Position {
         self.bb_colors[c].clear_bit(sq);
         self.occ.clear_bit(sq);
         self.occ_file.0 &= !(1u128 << sq.file_rot_index());
-        self.hash ^= piece_key(piece, sq);
+        let key = piece_key(piece, sq);
+        self.hash ^= key;
+        self.xor_split_hash(piece, key);
         self.mg_pst[c] -= pst_mg(piece, sq);
         self.eg_pst[c] -= pst_eg(piece, sq);
         self.phase -= PIECE_PHASE[piece.kind().index()];
@@ -146,7 +173,9 @@ impl Position {
         let rot_delta = (1u128 << from.file_rot_index()) ^ (1u128 << to.file_rot_index());
         self.occ_file.0 ^= rot_delta;
 
-        self.hash ^= piece_key(piece, from) ^ piece_key(piece, to);
+        let delta_key = piece_key(piece, from) ^ piece_key(piece, to);
+        self.hash ^= delta_key;
+        self.xor_split_hash(piece, delta_key);
         self.mg_pst[c] += pst_mg(piece, to) - pst_mg(piece, from);
         self.eg_pst[c] += pst_eg(piece, to) - pst_eg(piece, from);
         if piece.kind() == PieceKind::King {
@@ -354,6 +383,8 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             fullmove_number: self.fullmove_number,
             hash: prev_hash,
+            struct_hash: self.struct_hash,
+            non_pawn_hash: self.non_pawn_hash,
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
@@ -433,6 +464,8 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.fullmove_number = undo.fullmove_number;
         self.hash = undo.hash;
+        self.struct_hash = undo.struct_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
         self.mg_pst = undo.mg_pst;
         self.eg_pst = undo.eg_pst;
         self.phase = undo.phase;
@@ -467,6 +500,8 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             fullmove_number: self.fullmove_number,
             hash: prev_hash,
+            struct_hash: self.struct_hash,
+            non_pawn_hash: self.non_pawn_hash,
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
@@ -475,7 +510,9 @@ impl Position {
         let c = moved.color().index();
         if let Some(cap) = captured {
             let cc = cap.color().index();
-            self.hash ^= piece_key(cap, to);
+            let cap_key = piece_key(cap, to);
+            self.hash ^= cap_key;
+            self.xor_split_hash(cap, cap_key);
             self.mg_pst[cc] -= pst_mg(cap, to);
             self.eg_pst[cc] -= pst_eg(cap, to);
             self.phase -= PIECE_PHASE[cap.kind().index()];
@@ -484,7 +521,9 @@ impl Position {
             self.halfmove_clock = self.halfmove_clock.saturating_add(1);
         }
 
-        self.hash ^= piece_key(moved, from) ^ piece_key(moved, to) ^ side_key();
+        let mv_key = piece_key(moved, from) ^ piece_key(moved, to);
+        self.hash ^= mv_key ^ side_key();
+        self.xor_split_hash(moved, mv_key);
         self.mg_pst[c] += pst_mg(moved, to) - pst_mg(moved, from);
         self.eg_pst[c] += pst_eg(moved, to) - pst_eg(moved, from);
 
@@ -543,6 +582,8 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             fullmove_number: self.fullmove_number,
             hash: prev_hash,
+            struct_hash: self.struct_hash,
+            non_pawn_hash: self.non_pawn_hash,
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
@@ -570,6 +611,8 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.fullmove_number = undo.fullmove_number;
         self.hash = undo.hash;
+        self.struct_hash = undo.struct_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
     }
 
     /// True if `side` has at least one Rook, Knight, Cannon, or Pawn (used for NMP zugzwang guard).
@@ -665,6 +708,8 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             fullmove_number: self.fullmove_number,
             hash: self.hash,
+            struct_hash: self.struct_hash,
+            non_pawn_hash: self.non_pawn_hash,
             mg_pst: self.mg_pst,
             eg_pst: self.eg_pst,
             phase: self.phase,
@@ -875,5 +920,64 @@ impl Position {
         let mv = crate::notation::parse_chinese_move(self, notation)?;
         self.make_move(mv);
         Ok(mv)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_split_hashes_match_from_fen_and_unmake() {
+        let mut pos = Position::from_fen(
+            "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 w - - 0 1",
+        )
+        .unwrap();
+        let initial_struct = pos.struct_hash;
+        let initial_non_pawn = pos.non_pawn_hash;
+        let initial_ref = Position::from_fen(&pos.to_fen()).unwrap();
+        assert_eq!(initial_struct, initial_ref.struct_hash);
+        assert_eq!(initial_non_pawn, initial_ref.non_pawn_hash);
+
+        let null_u = pos.make_null_move();
+        assert_eq!(pos.struct_hash, initial_struct);
+        assert_eq!(pos.non_pawn_hash, initial_non_pawn);
+        pos.unmake_null_move(null_u);
+        assert_eq!(pos.struct_hash, initial_struct);
+        assert_eq!(pos.non_pawn_hash, initial_non_pawn);
+
+        let mut list = crate::movegen::MoveList::new();
+        crate::movegen::generate_legal(&mut pos, &mut list);
+        assert!(!list.as_slice().is_empty());
+
+        for (idx, &mv) in list.as_slice().iter().enumerate() {
+            if idx % 2 == 0 {
+                let undo = pos.make_move(mv);
+                let ref_pos = Position::from_fen(&pos.to_fen()).unwrap();
+                assert_eq!(pos.hash, ref_pos.hash);
+                assert_eq!(pos.struct_hash, ref_pos.struct_hash);
+                assert_eq!(pos.non_pawn_hash, ref_pos.non_pawn_hash);
+
+                let mut sub = crate::movegen::MoveList::new();
+                crate::movegen::generate_legal(&mut pos, &mut sub);
+                if let Some(&reply) = sub.as_slice().first() {
+                    let u2 = pos.make_move(reply);
+                    let ref2 = Position::from_fen(&pos.to_fen()).unwrap();
+                    assert_eq!(pos.struct_hash, ref2.struct_hash);
+                    assert_eq!(pos.non_pawn_hash, ref2.non_pawn_hash);
+                    pos.unmake_move(reply, u2);
+                }
+
+                pos.unmake_move(mv, undo);
+            } else if let Some(undo) = pos.try_make_move(mv) {
+                let ref_pos = Position::from_fen(&pos.to_fen()).unwrap();
+                assert_eq!(pos.hash, ref_pos.hash);
+                assert_eq!(pos.struct_hash, ref_pos.struct_hash);
+                assert_eq!(pos.non_pawn_hash, ref_pos.non_pawn_hash);
+                pos.unmake_move(mv, undo);
+            }
+            assert_eq!(pos.struct_hash, initial_struct);
+            assert_eq!(pos.non_pawn_hash, initial_non_pawn);
+        }
     }
 }

@@ -1056,12 +1056,32 @@ impl<'a> SearchWorker<'a> {
         self.pv.clear_ply(0);
         let mut moves = root_moves.clone();
         let mut scores = [0i32; MAX_MOVES];
-        let tt_move = self
-            .tt
-            .probe(pos.hash, 0)
-            .map(|p| p.mv)
-            .unwrap_or(Move::NONE);
-        score_moves(pos, &moves, &mut scores, tt_move, self.heuristics, 0, None);
+        let root_in_check = pos.is_in_check(pos.side);
+        let tt_hit_root = self.tt.probe(pos.hash, 0);
+        let tt_move = tt_hit_root.map(|p| p.mv).unwrap_or(Move::NONE);
+        let raw_root_eval = if root_in_check {
+            EVAL_NONE_I32
+        } else if let Some(h) = tt_hit_root.filter(|h| h.static_eval as i32 != EVAL_NONE_I32) {
+            h.static_eval as i32
+        } else {
+            self.evaluate_pos(pos, 0)
+        };
+        self.eval_stack[0] = if root_in_check {
+            EVAL_NONE_I32
+        } else {
+            self.heuristics
+                .correct_static_eval(pos, None, None, raw_root_eval)
+        };
+        score_moves(
+            pos,
+            &moves,
+            &mut scores,
+            tt_move,
+            self.heuristics,
+            0,
+            None,
+            None,
+        );
         if !pv_hint.is_none() {
             for (i, &mv) in moves.as_slice().iter().enumerate() {
                 if mv == pv_hint {
@@ -1089,11 +1109,12 @@ impl<'a> SearchWorker<'a> {
             let undo = pos.make_move(mv);
             self.push_nnue_move(0, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
             let score = if searched == 0 {
-                -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true)
+                -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true, false)
             } else {
-                let mut s = -self.alphabeta(pos, depth - 1, -alpha - 1, -alpha, 1, false, false);
+                let mut s =
+                    -self.alphabeta(pos, depth - 1, -alpha - 1, -alpha, 1, false, false, true);
                 if !self.aborted && s > alpha && s < beta {
-                    s = -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true);
+                    s = -self.alphabeta(pos, depth - 1, -beta, -alpha, 1, false, true, false);
                 }
                 s
             };
@@ -1125,9 +1146,15 @@ impl<'a> SearchWorker<'a> {
             } else {
                 (Bound::Upper, Move::NONE)
             };
-            let se = self.evaluate_pos(pos, 0);
-            self.tt
-                .store(pos.hash, stored_mv, best_score, se, depth as u8, bound, 0);
+            self.tt.store(
+                pos.hash,
+                stored_mv,
+                best_score,
+                raw_root_eval,
+                depth as u8,
+                bound,
+                0,
+            );
         }
 
         (best_move, best_score)
@@ -1143,6 +1170,7 @@ impl<'a> SearchWorker<'a> {
         ply: usize,
         null_moved: bool,
         pv_node: bool,
+        cut_node: bool,
     ) -> i32 {
         self.pv.clear_ply(ply);
 
@@ -1223,6 +1251,17 @@ impl<'a> SearchWorker<'a> {
             depth -= 1;
         }
 
+        let prev_info = if ply > 0 {
+            self.prev_moves[ply - 1]
+        } else {
+            None
+        };
+        let prev2_info = if ply > 1 {
+            self.prev_moves[ply - 2]
+        } else {
+            None
+        };
+
         let tt_eval = tt_hit
             .map(|h| h.static_eval as i32)
             .unwrap_or(EVAL_NONE_I32);
@@ -1233,9 +1272,15 @@ impl<'a> SearchWorker<'a> {
         } else {
             self.evaluate_pos(pos, ply)
         };
-        self.eval_stack[ply] = raw_static_eval;
+        let corrected_static_eval = if in_check {
+            EVAL_NONE_I32
+        } else {
+            self.heuristics
+                .correct_static_eval(pos, prev_info, prev2_info, raw_static_eval)
+        };
+        self.eval_stack[ply] = corrected_static_eval;
 
-        let mut eval = raw_static_eval;
+        let mut eval = corrected_static_eval;
         if !in_check {
             if let Some(hit) = tt_hit {
                 if hit.score.abs() < PERPETUAL_PENALTY {
@@ -1252,9 +1297,9 @@ impl<'a> SearchWorker<'a> {
         let improving = if in_check {
             false
         } else if ply >= 2 && self.eval_stack[ply - 2] != EVAL_NONE_I32 {
-            raw_static_eval > self.eval_stack[ply - 2]
+            corrected_static_eval > self.eval_stack[ply - 2]
         } else if ply >= 4 && self.eval_stack[ply - 4] != EVAL_NONE_I32 {
-            raw_static_eval > self.eval_stack[ply - 4]
+            corrected_static_eval > self.eval_stack[ply - 4]
         } else {
             false
         };
@@ -1304,14 +1349,24 @@ impl<'a> SearchWorker<'a> {
             let null_undo = pos.make_null_move();
             self.push_nnue_null(ply);
             self.prev_moves[ply] = None;
-            let score = -self.alphabeta(pos, depth - 1 - r, -beta, -beta + 1, ply + 1, true, false);
+            let score = -self.alphabeta(
+                pos,
+                depth - 1 - r,
+                -beta,
+                -beta + 1,
+                ply + 1,
+                true,
+                false,
+                !cut_node,
+            );
             pos.unmake_null_move(null_undo);
             if self.aborted {
                 return 0;
             }
             if score >= beta {
                 if depth >= 12 {
-                    let v = self.alphabeta(pos, depth - r - 1, beta - 1, beta, ply, true, false);
+                    let v =
+                        self.alphabeta(pos, depth - r - 1, beta - 1, beta, ply, true, false, false);
                     if self.aborted {
                         return 0;
                     }
@@ -1324,13 +1379,74 @@ impl<'a> SearchWorker<'a> {
             }
         }
 
+        // ProbCut: capture beating `beta + margin` verified at `depth - 4`
+        if !pv_node
+            && !in_check
+            && singular_excluded.is_none()
+            && depth >= 5
+            && beta.abs() < MATE_THRESHOLD
+        {
+            let probcut_beta = (beta + 200 - 40 * i32::from(improving)).min(MATE_THRESHOLD - 1);
+            let skip_probcut = tt_hit.is_some_and(|hit| {
+                (hit.depth as i32) >= depth - 3
+                    && hit.score < probcut_beta
+                    && matches!(hit.bound, Bound::Upper | Bound::Exact)
+            });
+            if !skip_probcut {
+                let mut pc_moves = MoveList::new();
+                generate_pseudo_legal(pos, &mut pc_moves, true);
+                let mut pc_scores = [0i32; MAX_MOVES];
+                score_captures(pos, &pc_moves, &mut pc_scores, Move::NONE, self.heuristics);
+                let pc_see_thresh = (probcut_beta - eval).max(1);
+                for idx in 0..pc_moves.len {
+                    pick_next(&mut pc_moves, &mut pc_scores, idx);
+                    let mv = pc_moves.moves[idx];
+                    if !see_ge(pos, mv, pc_see_thresh) {
+                        continue;
+                    }
+                    let moved_piece = pos.piece_at(mv.from_sq()).expect("probcut moved piece");
+                    let Some(undo) = pos.try_make_move(mv) else {
+                        continue;
+                    };
+                    self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
+                    self.prev_moves[ply] = Some((moved_piece.index(), mv.to_sq().index()));
+                    let mut pc_score =
+                        -self.qsearch(pos, -probcut_beta, -probcut_beta + 1, ply + 1, false);
+                    if !self.aborted && pc_score >= probcut_beta {
+                        pc_score = -self.alphabeta(
+                            pos,
+                            depth - 4,
+                            -probcut_beta,
+                            -probcut_beta + 1,
+                            ply + 1,
+                            false,
+                            false,
+                            !cut_node,
+                        );
+                    }
+                    pos.unmake_move(mv, undo);
+                    if self.aborted {
+                        return 0;
+                    }
+                    if pc_score >= probcut_beta {
+                        self.tt.store(
+                            pos.hash,
+                            mv,
+                            pc_score,
+                            raw_static_eval,
+                            (depth - 3) as u8,
+                            Bound::Lower,
+                            ply,
+                        );
+                        return pc_score;
+                    }
+                }
+            }
+        }
+
+        let tt_is_cap = !tt_move.is_none() && pos.piece_at(tt_move.to_sq()).is_some();
         let mut moves = MoveList::new();
         generate_pseudo_legal(pos, &mut moves, false);
-        let prev_info = if ply > 0 {
-            self.prev_moves[ply - 1]
-        } else {
-            None
-        };
         let mut scores = [0i32; MAX_MOVES];
         score_moves(
             pos,
@@ -1340,6 +1456,7 @@ impl<'a> SearchWorker<'a> {
             self.heuristics,
             ply,
             prev_info,
+            prev2_info,
         );
 
         let orig_alpha = alpha;
@@ -1361,6 +1478,16 @@ impl<'a> SearchWorker<'a> {
             let moved_piece = pos.piece_at(mv.from_sq()).expect("moved piece");
             let victim_kind = pos.piece_at(mv.to_sq()).map(|p| p.kind());
             let is_cap = victim_kind.is_some();
+            let quiet_hist = if is_cap {
+                0
+            } else {
+                self.heuristics.quiet_history_score(
+                    moved_piece.index(),
+                    mv.to_sq().index(),
+                    prev_info,
+                    prev2_info,
+                )
+            };
             let can_prune = !pv_node
                 && !in_check
                 && legal_count > 0
@@ -1378,7 +1505,9 @@ impl<'a> SearchWorker<'a> {
                     let fp = depth <= 6
                         && alpha.abs() < MATE_THRESHOLD
                         && eval + 110 + 95 * depth <= alpha;
-                    prune_move = lmp || fp || (depth <= 4 && !see_ge(pos, mv, -35 * depth * depth));
+                    let hp = depth <= 3 && quiet_hist < -4096 * depth;
+                    prune_move =
+                        lmp || fp || hp || (depth <= 4 && !see_ge(pos, mv, -35 * depth * depth));
                 }
             }
 
@@ -1414,16 +1543,35 @@ impl<'a> SearchWorker<'a> {
                         let s_depth = (depth - 1) / 2;
                         pos.unmake_move(mv, undo);
                         self.excluded_move[ply] = mv;
-                        let s_score =
-                            self.alphabeta(pos, s_depth, s_beta - 1, s_beta, ply, true, false);
+                        let s_score = self.alphabeta(
+                            pos,
+                            s_depth,
+                            s_beta - 1,
+                            s_beta,
+                            ply,
+                            true,
+                            false,
+                            cut_node,
+                        );
                         self.excluded_move[ply] = Move::NONE;
                         if self.aborted {
                             return 0;
                         }
-                        undo = pos.make_move(mv);
                         if s_score < s_beta {
-                            extension = 1;
+                            extension = if !pv_node && s_score < s_beta - 20 && depth < 14 {
+                                2
+                            } else {
+                                1
+                            };
+                        } else if s_beta >= beta && s_score >= beta {
+                            // Multi-cut: check BEFORE re-making `mv` so returning leaves `pos` intact.
+                            return s_score;
+                        } else if hit.score >= beta {
+                            extension = -2;
+                        } else if cut_node {
+                            extension = -1;
                         }
+                        undo = pos.make_move(mv);
                     }
                 }
             }
@@ -1434,7 +1582,16 @@ impl<'a> SearchWorker<'a> {
             let new_depth = depth - 1 + extension;
 
             let score = if legal_count == 1 {
-                -self.alphabeta(pos, new_depth, -beta, -alpha, ply + 1, false, pv_node)
+                -self.alphabeta(
+                    pos,
+                    new_depth,
+                    -beta,
+                    -alpha,
+                    ply + 1,
+                    false,
+                    pv_node,
+                    if pv_node { false } else { !cut_node },
+                )
             } else {
                 let mut reduction = 0;
                 if depth >= 3 && legal_count > 2 && !in_check && !is_cap && !gives_check {
@@ -1445,12 +1602,28 @@ impl<'a> SearchWorker<'a> {
                     if !improving {
                         reduction += 1;
                     }
+                    if cut_node {
+                        reduction += 1;
+                    }
+                    if tt_is_cap {
+                        reduction += 1;
+                    }
                     if scores[i] >= 700_000 {
                         reduction -= 1;
                     }
-                    let hist = self.heuristics.history[moved_piece.index()][mv.to_sq().index()];
-                    reduction -= (hist / 8_192).clamp(-2, 2);
+                    reduction -= (quiet_hist / 12_288).clamp(-2, 2);
                     reduction = reduction.clamp(0, (new_depth - 1).max(0));
+                } else if is_cap
+                    && scores[i] < 0
+                    && depth >= 3
+                    && legal_count > 2
+                    && !in_check
+                    && !gives_check
+                    && !pv_node
+                {
+                    reduction = (self.lmr[depth.min(63) as usize][legal_count.min(63)] / 2
+                        + i32::from(cut_node))
+                    .clamp(0, (new_depth - 1).max(0));
                 }
 
                 let mut s = -self.alphabeta(
@@ -1461,12 +1634,31 @@ impl<'a> SearchWorker<'a> {
                     ply + 1,
                     false,
                     false,
+                    true,
                 );
                 if !self.aborted && reduction > 0 && s > alpha {
-                    s = -self.alphabeta(pos, new_depth, -alpha - 1, -alpha, ply + 1, false, false);
+                    s = -self.alphabeta(
+                        pos,
+                        new_depth,
+                        -alpha - 1,
+                        -alpha,
+                        ply + 1,
+                        false,
+                        false,
+                        !cut_node,
+                    );
                 }
                 if !self.aborted && s > alpha && s < beta {
-                    s = -self.alphabeta(pos, new_depth, -beta, -alpha, ply + 1, false, pv_node);
+                    s = -self.alphabeta(
+                        pos,
+                        new_depth,
+                        -beta,
+                        -alpha,
+                        ply + 1,
+                        false,
+                        pv_node,
+                        false,
+                    );
                 }
                 s
             };
@@ -1510,13 +1702,17 @@ impl<'a> SearchWorker<'a> {
                             }
                         } else {
                             self.heuristics.record_killer(ply, mv);
-                            self.heuristics.update_history(
+                            self.heuristics.update_quiet_history(
+                                prev_info,
+                                prev2_info,
                                 moved_piece.index(),
                                 mv.to_sq().index(),
                                 bonus,
                             );
                             for q in 0..(quiet_len.saturating_sub(1)) {
-                                self.heuristics.update_history(
+                                self.heuristics.update_quiet_history(
+                                    prev_info,
+                                    prev2_info,
                                     quiet_pieces[q],
                                     quiet_tried[q].to_sq().index(),
                                     -bonus,
@@ -1541,6 +1737,22 @@ impl<'a> SearchWorker<'a> {
         }
 
         if singular_excluded.is_none() {
+            if !in_check
+                && raw_static_eval != EVAL_NONE_I32
+                && best_score.abs() < PERPETUAL_PENALTY
+                && (best_move.is_none() || pos.piece_at(best_move.to_sq()).is_none())
+                && ((best_score >= beta && best_score > corrected_static_eval)
+                    || (best_score <= orig_alpha && best_score < corrected_static_eval)
+                    || (best_score > orig_alpha && best_score < beta))
+            {
+                self.heuristics.update_correction(
+                    pos,
+                    prev_info,
+                    prev2_info,
+                    depth,
+                    best_score - corrected_static_eval,
+                );
+            }
             let (bound, stored_mv) = if best_score >= beta {
                 (Bound::Lower, best_move)
             } else if best_score > orig_alpha {
@@ -1619,8 +1831,18 @@ impl<'a> SearchWorker<'a> {
         } else {
             pos.is_in_check(pos.side)
         };
-        let stand_pat = if in_check {
-            EVAL_NONE_I32
+        let prev1 = if ply > 0 {
+            self.prev_moves[ply - 1]
+        } else {
+            None
+        };
+        let prev2 = if ply > 1 {
+            self.prev_moves[ply - 2]
+        } else {
+            None
+        };
+        let (raw_static_eval, stand_pat) = if in_check {
+            (EVAL_NONE_I32, EVAL_NONE_I32)
         } else {
             if pos.bb_colors[pos.side.index()].count() <= 5 && !pos.has_any_legal_move() {
                 return -MATE_SCORE + ply as i32;
@@ -1628,18 +1850,21 @@ impl<'a> SearchWorker<'a> {
             let tt_eval = tt_hit
                 .map(|h| h.static_eval as i32)
                 .unwrap_or(EVAL_NONE_I32);
-            let eval = if tt_eval != EVAL_NONE_I32 {
+            let raw_eval = if tt_eval != EVAL_NONE_I32 {
                 tt_eval
             } else {
                 self.evaluate_pos(pos, ply)
             };
+            let eval = self
+                .heuristics
+                .correct_static_eval(pos, prev1, prev2, raw_eval);
             if eval >= beta {
                 return eval;
             }
             if eval > alpha {
                 alpha = eval;
             }
-            eval
+            (raw_eval, eval)
         };
 
         let mut moves = MoveList::new();
@@ -1673,6 +1898,7 @@ impl<'a> SearchWorker<'a> {
             };
             legal_count += 1;
             self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
+            self.prev_moves[ply] = Some((moved_piece.index(), mv.to_sq().index()));
 
             let score = -self.qsearch(pos, -beta, -alpha, ply + 1, pv_node);
             pos.unmake_move(mv, undo);
@@ -1686,8 +1912,15 @@ impl<'a> SearchWorker<'a> {
                 if score > alpha {
                     alpha = score;
                     if score >= beta {
-                        self.tt
-                            .store(pos.hash, best_move, score, stand_pat, 0, Bound::Lower, ply);
+                        self.tt.store(
+                            pos.hash,
+                            best_move,
+                            score,
+                            raw_static_eval,
+                            0,
+                            Bound::Lower,
+                            ply,
+                        );
                         return score;
                     }
                 }
@@ -1702,8 +1935,15 @@ impl<'a> SearchWorker<'a> {
         } else {
             (Bound::Upper, Move::NONE)
         };
-        self.tt
-            .store(pos.hash, stored_mv, best_score, stand_pat, 0, bound, ply);
+        self.tt.store(
+            pos.hash,
+            stored_mv,
+            best_score,
+            raw_static_eval,
+            0,
+            bound,
+            ply,
+        );
         best_score
     }
 }

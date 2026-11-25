@@ -3,9 +3,32 @@
 use crate::movegen::MoveList;
 use crate::position::Position;
 use crate::search::see::{piece_see_value, see_ge};
-use crate::types::{Move, MAX_PLY, NUM_PIECES, NUM_PIECE_KINDS, NUM_SQUARES};
+use crate::types::{Move, MATE_THRESHOLD, MAX_PLY, NUM_PIECES, NUM_PIECE_KINDS, NUM_SQUARES};
 
 pub const MAX_HISTORY: i32 = 32_768;
+pub const MAX_CONT_HISTORY: i32 = 16_384;
+pub const CORR_HIST_SIZE: usize = 16_384;
+pub const CORR_HIST_MASK: usize = CORR_HIST_SIZE - 1;
+pub const MAX_CORR_HIST: i32 = 8_192;
+pub const CONT_NONE: usize = NUM_PIECES * NUM_SQUARES;
+pub const CONT_SLOTS: usize = CONT_NONE + 1;
+
+#[inline]
+fn cont_corr_index(prev1: Option<(usize, usize)>, prev2: Option<(usize, usize)>) -> Option<usize> {
+    let (p1, to1) = prev1?;
+    let s1 = p1 * NUM_SQUARES + to1;
+    let s2 = prev2.map_or(CONT_NONE, |(p2, to2)| p2 * NUM_SQUARES + to2);
+    Some(s1 * CONT_SLOTS + s2)
+}
+
+#[inline]
+fn apply_corr_update(entry: &mut i16, delta: i32) {
+    let cur = *entry as i32;
+    let clamped = delta.clamp(-MAX_CORR_HIST / 4, MAX_CORR_HIST / 4);
+    let next = (cur + clamped - (cur * clamped.abs()) / MAX_CORR_HIST)
+        .clamp(-MAX_CORR_HIST, MAX_CORR_HIST);
+    *entry = next as i16;
+}
 
 #[derive(Clone)]
 pub struct SearchHeuristics {
@@ -13,6 +36,10 @@ pub struct SearchHeuristics {
     pub history: [[i32; NUM_SQUARES]; NUM_PIECES],
     pub countermoves: [[Move; NUM_SQUARES]; NUM_PIECES],
     pub cap_history: [[[i32; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES],
+    pub cont_history: Box<[i16]>,
+    pub struct_corr: Box<[[i16; 2]]>,
+    pub non_pawn_corr: Box<[[[i16; 2]; 2]]>,
+    pub cont_corr: Box<[i16]>,
 }
 
 impl Default for SearchHeuristics {
@@ -28,6 +55,10 @@ impl SearchHeuristics {
             history: [[0; NUM_SQUARES]; NUM_PIECES],
             countermoves: [[Move::NONE; NUM_SQUARES]; NUM_PIECES],
             cap_history: [[[0; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES],
+            cont_history: vec![0i16; CONT_NONE * CONT_NONE].into_boxed_slice(),
+            struct_corr: vec![[0i16; 2]; CORR_HIST_SIZE].into_boxed_slice(),
+            non_pawn_corr: vec![[[0i16; 2]; 2]; CORR_HIST_SIZE].into_boxed_slice(),
+            cont_corr: vec![0i16; NUM_PIECES * NUM_SQUARES * CONT_SLOTS].into_boxed_slice(),
         }
     }
 
@@ -36,6 +67,10 @@ impl SearchHeuristics {
         self.history = [[0; NUM_SQUARES]; NUM_PIECES];
         self.countermoves = [[Move::NONE; NUM_SQUARES]; NUM_PIECES];
         self.cap_history = [[[0; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES];
+        self.cont_history.fill(0);
+        self.struct_corr.fill([0; 2]);
+        self.non_pawn_corr.fill([[0; 2]; 2]);
+        self.cont_corr.fill(0);
     }
 
     pub fn decay_history(&mut self) {
@@ -51,6 +86,134 @@ impl SearchHeuristics {
                     *v /= 2;
                 }
             }
+        }
+        for v in self.cont_history.iter_mut() {
+            *v /= 2;
+        }
+        for pair in self.struct_corr.iter_mut() {
+            pair[0] /= 2;
+            pair[1] /= 2;
+        }
+        for entry in self.non_pawn_corr.iter_mut() {
+            for c_row in entry.iter_mut() {
+                c_row[0] /= 2;
+                c_row[1] /= 2;
+            }
+        }
+        for v in self.cont_corr.iter_mut() {
+            *v /= 2;
+        }
+    }
+
+    #[inline]
+    pub fn cont_hist_get(
+        &self,
+        prev: Option<(usize, usize)>,
+        piece_idx: usize,
+        to_idx: usize,
+    ) -> i32 {
+        let Some((pp, pt)) = prev else {
+            return 0;
+        };
+        let idx = (pp * NUM_SQUARES + pt) * CONT_NONE + (piece_idx * NUM_SQUARES + to_idx);
+        self.cont_history[idx] as i32
+    }
+
+    #[inline]
+    pub fn update_cont_history(
+        &mut self,
+        prev: Option<(usize, usize)>,
+        piece_idx: usize,
+        to_idx: usize,
+        bonus: i32,
+    ) {
+        let Some((pp, pt)) = prev else {
+            return;
+        };
+        let idx = (pp * NUM_SQUARES + pt) * CONT_NONE + (piece_idx * NUM_SQUARES + to_idx);
+        let clamped = bonus.clamp(-4096, 4096);
+        let cur = self.cont_history[idx] as i32;
+        let next = (cur + clamped - (cur * clamped.abs()) / MAX_CONT_HISTORY)
+            .clamp(-MAX_CONT_HISTORY, MAX_CONT_HISTORY);
+        self.cont_history[idx] = next as i16;
+    }
+
+    #[inline]
+    pub fn quiet_history_score(
+        &self,
+        piece_idx: usize,
+        to_idx: usize,
+        prev1: Option<(usize, usize)>,
+        prev2: Option<(usize, usize)>,
+    ) -> i32 {
+        self.history[piece_idx][to_idx]
+            + self.cont_hist_get(prev1, piece_idx, to_idx)
+            + self.cont_hist_get(prev2, piece_idx, to_idx)
+    }
+
+    #[inline]
+    pub fn update_quiet_history(
+        &mut self,
+        prev1: Option<(usize, usize)>,
+        prev2: Option<(usize, usize)>,
+        piece_idx: usize,
+        to_idx: usize,
+        bonus: i32,
+    ) {
+        self.update_history(piece_idx, to_idx, bonus);
+        self.update_cont_history(prev1, piece_idx, to_idx, bonus);
+        self.update_cont_history(prev2, piece_idx, to_idx, bonus);
+    }
+
+    #[inline]
+    pub fn correct_static_eval(
+        &self,
+        pos: &Position,
+        prev1: Option<(usize, usize)>,
+        prev2: Option<(usize, usize)>,
+        raw_eval: i32,
+    ) -> i32 {
+        if raw_eval.abs() >= MATE_THRESHOLD {
+            return raw_eval;
+        }
+        let stm = pos.side.index();
+        let sc = self.struct_corr[(pos.struct_hash as usize) & CORR_HIST_MASK][stm] as i32;
+        let np0 =
+            self.non_pawn_corr[(pos.non_pawn_hash[0] as usize) & CORR_HIST_MASK][0][stm] as i32;
+        let np1 =
+            self.non_pawn_corr[(pos.non_pawn_hash[1] as usize) & CORR_HIST_MASK][1][stm] as i32;
+        let cc = cont_corr_index(prev1, prev2).map_or(0, |idx| self.cont_corr[idx] as i32);
+        let corr = (sc * 2 + np0 + np1 + cc) / 320;
+        (raw_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
+    }
+
+    #[inline]
+    pub fn update_correction(
+        &mut self,
+        pos: &Position,
+        prev1: Option<(usize, usize)>,
+        prev2: Option<(usize, usize)>,
+        depth: i32,
+        diff_cp: i32,
+    ) {
+        let stm = pos.side.index();
+        let weight = (depth + 1).clamp(1, 16);
+        let bonus = (diff_cp * weight * 4).clamp(-MAX_CORR_HIST / 4, MAX_CORR_HIST / 4);
+        let np_bonus = (bonus * 3) / 4;
+        apply_corr_update(
+            &mut self.struct_corr[(pos.struct_hash as usize) & CORR_HIST_MASK][stm],
+            bonus,
+        );
+        apply_corr_update(
+            &mut self.non_pawn_corr[(pos.non_pawn_hash[0] as usize) & CORR_HIST_MASK][0][stm],
+            np_bonus,
+        );
+        apply_corr_update(
+            &mut self.non_pawn_corr[(pos.non_pawn_hash[1] as usize) & CORR_HIST_MASK][1][stm],
+            np_bonus,
+        );
+        if let Some(idx) = cont_corr_index(prev1, prev2) {
+            apply_corr_update(&mut self.cont_corr[idx], np_bonus);
         }
     }
 
@@ -88,6 +251,7 @@ impl SearchHeuristics {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn score_moves(
     pos: &Position,
     list: &MoveList,
@@ -96,6 +260,7 @@ pub fn score_moves(
     heuristics: &SearchHeuristics,
     ply: usize,
     prev_move_info: Option<(usize, usize)>,
+    prev2_move_info: Option<(usize, usize)>,
 ) {
     let k1 = if ply < MAX_PLY {
         heuristics.killers[ply][0]
@@ -137,7 +302,12 @@ pub fn score_moves(
             scores[i] = 700_000;
         } else {
             let mover = pos.piece_at(mv.from_sq()).expect("mover exists");
-            scores[i] = heuristics.history[mover.index()][mv.to_sq().index()];
+            scores[i] = heuristics.quiet_history_score(
+                mover.index(),
+                mv.to_sq().index(),
+                prev_move_info,
+                prev2_move_info,
+            );
         }
     }
 }
