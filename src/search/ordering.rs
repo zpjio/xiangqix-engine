@@ -87,22 +87,6 @@ impl SearchHeuristics {
                 }
             }
         }
-        for v in self.cont_history.iter_mut() {
-            *v /= 2;
-        }
-        for pair in self.struct_corr.iter_mut() {
-            pair[0] /= 2;
-            pair[1] /= 2;
-        }
-        for entry in self.non_pawn_corr.iter_mut() {
-            for c_row in entry.iter_mut() {
-                c_row[0] /= 2;
-                c_row[1] /= 2;
-            }
-        }
-        for v in self.cont_corr.iter_mut() {
-            *v /= 2;
-        }
     }
 
     #[inline]
@@ -145,10 +129,12 @@ impl SearchHeuristics {
         to_idx: usize,
         prev1: Option<(usize, usize)>,
         prev2: Option<(usize, usize)>,
+        prev4: Option<(usize, usize)>,
     ) -> i32 {
         self.history[piece_idx][to_idx]
             + self.cont_hist_get(prev1, piece_idx, to_idx)
             + self.cont_hist_get(prev2, piece_idx, to_idx)
+            + self.cont_hist_get(prev4, piece_idx, to_idx) / 2
     }
 
     #[inline]
@@ -156,6 +142,7 @@ impl SearchHeuristics {
         &mut self,
         prev1: Option<(usize, usize)>,
         prev2: Option<(usize, usize)>,
+        prev4: Option<(usize, usize)>,
         piece_idx: usize,
         to_idx: usize,
         bonus: i32,
@@ -163,6 +150,7 @@ impl SearchHeuristics {
         self.update_history(piece_idx, to_idx, bonus);
         self.update_cont_history(prev1, piece_idx, to_idx, bonus);
         self.update_cont_history(prev2, piece_idx, to_idx, bonus);
+        self.update_cont_history(prev4, piece_idx, to_idx, bonus / 2);
     }
 
     #[inline]
@@ -261,6 +249,7 @@ pub fn score_moves(
     ply: usize,
     prev_move_info: Option<(usize, usize)>,
     prev2_move_info: Option<(usize, usize)>,
+    prev4_move_info: Option<(usize, usize)>,
 ) {
     let k1 = if ply < MAX_PLY {
         heuristics.killers[ply][0]
@@ -307,6 +296,7 @@ pub fn score_moves(
                 mv.to_sq().index(),
                 prev_move_info,
                 prev2_move_info,
+                prev4_move_info,
             );
         }
     }

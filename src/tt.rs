@@ -36,6 +36,7 @@ pub struct TTProbe {
     pub depth: u8,
     pub bound: Bound,
     pub static_eval: i16,
+    pub tt_pv: bool,
 }
 
 #[repr(C)]
@@ -69,12 +70,21 @@ impl Default for TTCluster {
 const _: () = assert!(std::mem::size_of::<TTCluster>() == 64);
 
 #[inline]
-fn pack_data(mv: Move, score: i16, depth: u8, bound: Bound, gen: u8, static_eval: i16) -> u64 {
+fn pack_data(
+    mv: Move,
+    score: i16,
+    depth: u8,
+    bound: Bound,
+    gen: u8,
+    tt_pv: bool,
+    static_eval: i16,
+) -> u64 {
     (mv.0 as u64)
         | ((score as u16 as u64) << 16)
         | ((depth as u64) << 32)
         | (((bound as u64) & 0x3) << 40)
-        | (((gen as u64) & 0x3f) << 42)
+        | (((gen as u64) & 0x1f) << 42)
+        | ((u64::from(tt_pv)) << 47)
         | ((static_eval as u16 as u64) << 48)
 }
 
@@ -100,7 +110,12 @@ fn unpack_bound(data: u64) -> Bound {
 
 #[inline]
 fn unpack_gen(data: u64) -> u8 {
-    ((data >> 42) & 0x3f) as u8
+    ((data >> 42) & 0x1f) as u8
+}
+
+#[inline]
+fn unpack_tt_pv(data: u64) -> bool {
+    ((data >> 47) & 1) != 0
 }
 
 #[inline]
@@ -156,7 +171,27 @@ impl TranspositionTable {
 
     #[inline]
     pub fn new_search(&mut self) {
-        self.generation = self.generation.wrapping_add(1) & 0x3f;
+        self.generation = self.generation.wrapping_add(1) & 0x1f;
+    }
+
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        let idx = (key as usize) & self.mask;
+        let ptr = (&self.clusters[idx] as *const TTCluster).cast::<u8>();
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _ = ptr;
     }
 
     #[inline]
@@ -175,6 +210,7 @@ impl TranspositionTable {
                         depth: unpack_depth(data),
                         bound,
                         static_eval: unpack_static_eval(data),
+                        tt_pv: unpack_tt_pv(data),
                     });
                 }
             }
@@ -193,6 +229,7 @@ impl TranspositionTable {
         depth: u8,
         bound: Bound,
         ply: usize,
+        tt_pv: bool,
     ) {
         let idx = (key as usize) & self.mask;
         let cluster = &self.clusters[idx];
@@ -200,6 +237,7 @@ impl TranspositionTable {
         let mut target_idx = 0usize;
         let mut lowest_priority = i32::MAX;
         let mut preserved_mv = mv;
+        let mut stored_tt_pv = tt_pv;
 
         for (slot_idx, entry) in cluster.entries.iter().enumerate() {
             let old_data = entry.data.load(Ordering::Relaxed);
@@ -219,6 +257,7 @@ impl TranspositionTable {
                 if mv.is_none() {
                     preserved_mv = unpack_mv(old_data);
                 }
+                stored_tt_pv |= unpack_tt_pv(old_data);
                 target_idx = slot_idx;
                 break;
             }
@@ -232,7 +271,7 @@ impl TranspositionTable {
             if lowest_priority > i32::MIN {
                 let old_depth = unpack_depth(old_data);
                 let old_gen = unpack_gen(old_data);
-                let age_diff = self.generation.wrapping_sub(old_gen) & 0x3f;
+                let age_diff = self.generation.wrapping_sub(old_gen) & 0x1f;
                 let priority = (old_depth as i32) - (age_diff as i32) * 8
                     + if old_bound == Bound::Exact { 2 } else { 0 };
                 if priority < lowest_priority {
@@ -254,6 +293,7 @@ impl TranspositionTable {
             depth,
             bound,
             self.generation,
+            stored_tt_pv,
             tt_eval,
         );
         let entry = &cluster.entries[target_idx];
@@ -299,25 +339,28 @@ mod tests {
             Square::from_uci("e2").unwrap(),
             false,
         );
-        tt.store(k0, mv, 40, 35, 6, Bound::Exact, 0);
-        tt.store(k1, mv, 10, 10, 2, Bound::Lower, 0);
-        tt.store(k2, mv, 20, 20, 4, Bound::Upper, 0);
-        tt.store(k3, mv, 30, 30, 5, Bound::Exact, 0);
+        tt.store(k0, mv, 40, 35, 6, Bound::Exact, 0, true);
+        tt.store(k1, mv, 10, 10, 2, Bound::Lower, 0, false);
+        tt.store(k2, mv, 20, 20, 4, Bound::Upper, 0, false);
+        tt.store(k3, mv, 30, 30, 5, Bound::Exact, 0, true);
 
         // All 4 colliding keys coexist in the same cluster
         assert_eq!(tt.probe(k0, 0).unwrap().score, 40);
+        assert!(tt.probe(k0, 0).unwrap().tt_pv);
         assert_eq!(tt.probe(k1, 0).unwrap().score, 10);
+        assert!(!tt.probe(k1, 0).unwrap().tt_pv);
         assert_eq!(tt.probe(k2, 0).unwrap().score, 20);
         assert_eq!(tt.probe(k3, 0).unwrap().score, 30);
 
-        // Fail-low update on k0 with Move::NONE must preserve existing bestmove
-        tt.store(k0, Move::NONE, 15, 35, 7, Bound::Upper, 0);
+        // Fail-low update on k0 with Move::NONE must preserve existing bestmove & tt_pv
+        tt.store(k0, Move::NONE, 15, 35, 7, Bound::Upper, 0, false);
         let hit0 = tt.probe(k0, 0).unwrap();
         assert_eq!(hit0.mv, mv);
         assert_eq!(hit0.score, 15);
+        assert!(hit0.tt_pv);
 
         // 5th colliding key evicts lowest priority (k1 at depth=2), keeping k0/k2/k3
-        tt.store(k4, mv, 50, 50, 8, Bound::Exact, 0);
+        tt.store(k4, mv, 50, 50, 8, Bound::Exact, 0, false);
         assert!(tt.probe(k1, 0).is_none());
         assert!(tt.probe(k4, 0).is_some());
         assert!(tt.probe(k0, 0).is_some());

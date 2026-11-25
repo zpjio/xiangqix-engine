@@ -124,6 +124,15 @@ impl FinnyTable {
             entries: std::array::from_fn(|_| std::array::from_fn(|_| FinnyEntry::empty())),
         }
     }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        for side in &mut self.entries {
+            for entry in side.iter_mut() {
+                entry.initialized = false;
+            }
+        }
+    }
 }
 
 /// Incremental dual-perspective (`[Red, Black]`) int16 HalfKA accumulator.
@@ -869,54 +878,83 @@ pub fn forward_l2_screlu(
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::{
-            vaddq_s64, vdupq_n_s16, vdupq_n_s64, vget_high_s16, vget_high_s32, vget_low_s16,
-            vget_low_s32, vld1q_s16, vmaxq_s16, vminq_s16, vmlal_s32, vmovl_s16, vmull_s16,
-            vst1q_s64,
+            int16x8_t, int64x2_t, vaddq_s64, vdupq_n_s16, vdupq_n_s64, vget_high_s16,
+            vget_high_s32, vget_low_s16, vget_low_s32, vld1q_s16, vmaxq_s16, vminq_s16, vmlal_s32,
+            vmovl_s16, vmull_s16, vst1q_s64,
         };
+
+        #[inline(always)]
+        unsafe fn neon_mac_screlu(
+            acc_a: int64x2_t,
+            acc_b: int64x2_t,
+            acc_ptr: *const i16,
+            w_ptr: *const i16,
+            zero: int16x8_t,
+            qa_v: int16x8_t,
+        ) -> (int64x2_t, int64x2_t) {
+            let v = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr), zero), qa_v);
+            let w = vld1q_s16(w_ptr);
+
+            let v_lo = vget_low_s16(v);
+            let vw_lo = vmull_s16(v_lo, vget_low_s16(w));
+            let v32_lo = vmovl_s16(v_lo);
+            let na = vmlal_s32(acc_a, vget_low_s32(vw_lo), vget_low_s32(v32_lo));
+            let nb = vmlal_s32(acc_b, vget_high_s32(vw_lo), vget_high_s32(v32_lo));
+
+            let v_hi = vget_high_s16(v);
+            let vw_hi = vmull_s16(v_hi, vget_high_s16(w));
+            let v32_hi = vmovl_s16(v_hi);
+            (
+                vmlal_s32(na, vget_low_s32(vw_hi), vget_low_s32(v32_hi)),
+                vmlal_s32(nb, vget_high_s32(vw_hi), vget_high_s32(v32_hi)),
+            )
+        }
+
         let zero = vdupq_n_s16(0);
         let qa_v = vdupq_n_s16(qa as i16);
-        let mut acc64_a = vdupq_n_s64(0);
-        let mut acc64_b = vdupq_n_s64(0);
+        let mut acc64_0 = vdupq_n_s64(0);
+        let mut acc64_1 = vdupq_n_s64(0);
+        let mut acc64_2 = vdupq_n_s64(0);
+        let mut acc64_3 = vdupq_n_s64(0);
         let mut i = 0;
         while i < L1_SIZE {
-            let u = vminq_s16(vmaxq_s16(vld1q_s16(us_acc.as_ptr().add(i)), zero), qa_v);
-            let wu = vld1q_s16(l2_us.as_ptr().add(i));
-
-            let u_lo = vget_low_s16(u);
-            let wu_lo = vget_low_s16(wu);
-            let uw_lo = vmull_s16(u_lo, wu_lo);
-            let u32_lo = vmovl_s16(u_lo);
-            acc64_a = vmlal_s32(acc64_a, vget_low_s32(uw_lo), vget_low_s32(u32_lo));
-            acc64_b = vmlal_s32(acc64_b, vget_high_s32(uw_lo), vget_high_s32(u32_lo));
-
-            let u_hi = vget_high_s16(u);
-            let wu_hi = vget_high_s16(wu);
-            let uw_hi = vmull_s16(u_hi, wu_hi);
-            let u32_hi = vmovl_s16(u_hi);
-            acc64_a = vmlal_s32(acc64_a, vget_low_s32(uw_hi), vget_low_s32(u32_hi));
-            acc64_b = vmlal_s32(acc64_b, vget_high_s32(uw_hi), vget_high_s32(u32_hi));
-
-            let t = vminq_s16(vmaxq_s16(vld1q_s16(them_acc.as_ptr().add(i)), zero), qa_v);
-            let wt = vld1q_s16(l2_them.as_ptr().add(i));
-
-            let t_lo = vget_low_s16(t);
-            let wt_lo = vget_low_s16(wt);
-            let tw_lo = vmull_s16(t_lo, wt_lo);
-            let t32_lo = vmovl_s16(t_lo);
-            acc64_a = vmlal_s32(acc64_a, vget_low_s32(tw_lo), vget_low_s32(t32_lo));
-            acc64_b = vmlal_s32(acc64_b, vget_high_s32(tw_lo), vget_high_s32(t32_lo));
-
-            let t_hi = vget_high_s16(t);
-            let wt_hi = vget_high_s16(wt);
-            let tw_hi = vmull_s16(t_hi, wt_hi);
-            let t32_hi = vmovl_s16(t_hi);
-            acc64_a = vmlal_s32(acc64_a, vget_low_s32(tw_hi), vget_low_s32(t32_hi));
-            acc64_b = vmlal_s32(acc64_b, vget_high_s32(tw_hi), vget_high_s32(t32_hi));
-
-            i += 8;
+            (acc64_0, acc64_1) = neon_mac_screlu(
+                acc64_0,
+                acc64_1,
+                us_acc.as_ptr().add(i),
+                l2_us.as_ptr().add(i),
+                zero,
+                qa_v,
+            );
+            (acc64_2, acc64_3) = neon_mac_screlu(
+                acc64_2,
+                acc64_3,
+                them_acc.as_ptr().add(i),
+                l2_them.as_ptr().add(i),
+                zero,
+                qa_v,
+            );
+            (acc64_0, acc64_1) = neon_mac_screlu(
+                acc64_0,
+                acc64_1,
+                us_acc.as_ptr().add(i + 8),
+                l2_us.as_ptr().add(i + 8),
+                zero,
+                qa_v,
+            );
+            (acc64_2, acc64_3) = neon_mac_screlu(
+                acc64_2,
+                acc64_3,
+                them_acc.as_ptr().add(i + 8),
+                l2_them.as_ptr().add(i + 8),
+                zero,
+                qa_v,
+            );
+            i += 16;
         }
         let mut lanes = [0i64; 2];
-        vst1q_s64(lanes.as_mut_ptr(), vaddq_s64(acc64_a, acc64_b));
+        let combined = vaddq_s64(vaddq_s64(acc64_0, acc64_1), vaddq_s64(acc64_2, acc64_3));
+        vst1q_s64(lanes.as_mut_ptr(), combined);
         let sum = lanes[0] + lanes[1];
         let qa64 = qa as i64;
         let qb64 = qb as i64;
