@@ -76,6 +76,7 @@ pub fn run_datagen(
     concurrency: usize,
     out_path: &str,
     evalfile: Option<&str>,
+    seed_base: u64,
 ) -> Result<(), String> {
     let (use_nnue, shared_nnue) = match evalfile {
         Some(ef) if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") => {
@@ -131,7 +132,10 @@ pub fn run_datagen(
                         break;
                     }
                     let opening_plies = 4 + (g_idx % 3);
-                    let mut pos = generate_opening_position(100_003 + g_idx as u64, opening_plies);
+                    let mut pos = generate_opening_position(
+                        seed_base.wrapping_add(g_idx as u64),
+                        opening_plies,
+                    );
                     engine.clear_hash();
 
                     let mut candidates: Vec<(String, i32)> = Vec::new();

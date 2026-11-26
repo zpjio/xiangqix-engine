@@ -2,12 +2,15 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::eval::NnueWeights;
 use crate::movegen::{generate_legal, MoveList};
 use crate::position::{Position, RepetitionKind};
+use crate::search::params::{NUM_SEARCH_PARAMS, PARAM_SPECS};
+use crate::search::{SearchConfig, SearchEngine, SearchLimits, SearchParams};
 use crate::tuning::generate_opening_position;
 use crate::types::{Color, Move, MATE_THRESHOLD};
 
@@ -15,6 +18,7 @@ use crate::types::{Color, Move, MATE_THRESHOLD};
 pub enum MatchLimit {
     MovetimeMs(u64),
     Nodes(u64),
+    TimeControl { base_ms: u64, inc_ms: u64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,7 +134,7 @@ impl UciSubprocess {
         &mut self,
         opening_fen: &str,
         moves: &[String],
-        limit: MatchLimit,
+        go_cmd: &str,
     ) -> (String, Option<i32>) {
         let pos_ok = if moves.is_empty() {
             self.send(&format!("position fen {opening_fen}"))
@@ -143,11 +147,7 @@ impl UciSubprocess {
         if !pos_ok {
             return ("(none)".to_string(), None);
         }
-        let go_cmd = match limit {
-            MatchLimit::MovetimeMs(ms) => format!("go movetime {ms}"),
-            MatchLimit::Nodes(n) => format!("go nodes {n}"),
-        };
-        if !self.send(&go_cmd) {
+        if !self.send(go_cmd) {
             return ("(none)".to_string(), None);
         }
 
@@ -185,12 +185,67 @@ impl UciSubprocess {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SpsaConfig<'a> {
+    pub evalfile: Option<&'a str>,
+    pub iters: usize,
+    pub games_per_iter: usize,
+    pub movetime_ms: u64,
+    pub concurrency: usize,
+    pub seed: u64,
+}
+
 impl Drop for UciSubprocess {
     fn drop(&mut self) {
         let _ = writeln!(self.stdin, "quit");
         let _ = self.stdin.flush();
         let _ = self.child.wait();
     }
+}
+
+fn adjudicate_turn_start(pos: &mut Position, list: &mut MoveList) -> Option<f64> {
+    generate_legal(pos, list);
+    if list.len == 0 {
+        return Some(if pos.side == Color::Red { 0.0 } else { 1.0 });
+    }
+    match pos.game_repetition_status() {
+        RepetitionKind::None => {}
+        RepetitionKind::Draw => return Some(0.5),
+        RepetitionKind::PerpetualCheckBy(c) | RepetitionKind::PerpetualChaseBy(c) => {
+            return Some(if c == Color::Red { 0.0 } else { 1.0 });
+        }
+    }
+    if pos.halfmove_clock >= 120 {
+        return Some(0.5);
+    }
+    None
+}
+
+fn update_resign_streak(
+    side: Color,
+    score_opt: Option<i32>,
+    high_streak: &mut u32,
+    last_sign: &mut i8,
+) -> Option<f64> {
+    if let Some(cp) = score_opt {
+        let red_cp = if side == Color::Red { cp } else { -cp };
+        if red_cp.abs() >= 900 && red_cp.abs() < MATE_THRESHOLD {
+            let s = if red_cp > 0 { 1i8 } else { -1i8 };
+            if s == *last_sign {
+                *high_streak += 1;
+            } else {
+                *last_sign = s;
+                *high_streak = 1;
+            }
+            if *high_streak >= 6 {
+                return Some(if s > 0 { 1.0 } else { 0.0 });
+            }
+        } else {
+            *high_streak = 0;
+            *last_sign = 0;
+        }
+    }
+    None
 }
 
 /// Returns score for Red (`1.0`, `0.5`, or `0.0`).
@@ -209,28 +264,44 @@ fn play_single_game(
     let mut list = MoveList::new();
     let mut high_streak = 0u32;
     let mut last_sign = 0i8;
+    let mut red_rem_ms = match limit {
+        MatchLimit::TimeControl { base_ms, .. } => base_ms,
+        _ => 0,
+    };
+    let mut black_rem_ms = red_rem_ms;
 
     for _ in 0..260 {
-        generate_legal(&mut pos, &mut list);
-        if list.len == 0 {
-            return if pos.side == Color::Red { 0.0 } else { 1.0 };
-        }
-        match pos.game_repetition_status() {
-            RepetitionKind::None => {}
-            RepetitionKind::Draw => return 0.5,
-            RepetitionKind::PerpetualCheckBy(c) | RepetitionKind::PerpetualChaseBy(c) => {
-                return if c == Color::Red { 0.0 } else { 1.0 };
-            }
-        }
-        if pos.halfmove_clock >= 120 {
-            return 0.5;
+        if let Some(res) = adjudicate_turn_start(&mut pos, &mut list) {
+            return res;
         }
 
-        let (bm_str, score_opt) = if pos.side == Color::Red {
-            red.search(&opening_fen, &moves_uci, limit)
-        } else {
-            black.search(&opening_fen, &moves_uci, limit)
+        let go_cmd = match limit {
+            MatchLimit::MovetimeMs(ms) => format!("go movetime {ms}"),
+            MatchLimit::Nodes(n) => format!("go nodes {n}"),
+            MatchLimit::TimeControl { inc_ms, .. } => format!(
+                "go wtime {} btime {} winc {inc_ms} binc {inc_ms}",
+                red_rem_ms.max(10),
+                black_rem_ms.max(10)
+            ),
         };
+        let t_move = std::time::Instant::now();
+        let (bm_str, score_opt) = if pos.side == Color::Red {
+            red.search(&opening_fen, &moves_uci, &go_cmd)
+        } else {
+            black.search(&opening_fen, &moves_uci, &go_cmd)
+        };
+        if let MatchLimit::TimeControl { inc_ms, .. } = limit {
+            let elapsed_ms = t_move.elapsed().as_millis() as u64;
+            let rem = if pos.side == Color::Red {
+                &mut red_rem_ms
+            } else {
+                &mut black_rem_ms
+            };
+            if elapsed_ms >= *rem {
+                return if pos.side == Color::Red { 0.0 } else { 1.0 };
+            }
+            *rem = (*rem - elapsed_ms).saturating_add(inc_ms);
+        }
 
         let picked = Move::from_uci(&bm_str).and_then(|parsed| {
             list.as_slice()
@@ -243,23 +314,10 @@ fn play_single_game(
             return if pos.side == Color::Red { 0.0 } else { 1.0 };
         };
 
-        if let Some(cp) = score_opt {
-            let red_cp = if pos.side == Color::Red { cp } else { -cp };
-            if red_cp.abs() >= 900 && red_cp.abs() < MATE_THRESHOLD {
-                let s = if red_cp > 0 { 1i8 } else { -1i8 };
-                if s == last_sign {
-                    high_streak += 1;
-                } else {
-                    last_sign = s;
-                    high_streak = 1;
-                }
-                if high_streak >= 6 {
-                    return if s > 0 { 1.0 } else { 0.0 };
-                }
-            } else {
-                high_streak = 0;
-                last_sign = 0;
-            }
+        if let Some(res) =
+            update_resign_streak(pos.side, score_opt, &mut high_streak, &mut last_sign)
+        {
+            return res;
         }
 
         pos.make_move(mv);
@@ -267,6 +325,251 @@ fn play_single_game(
     }
 
     0.5
+}
+
+fn play_inprocess_game(
+    red: &mut SearchEngine,
+    black: &mut SearchEngine,
+    opening: &Position,
+    movetime_ms: u64,
+    stop: &Arc<AtomicBool>,
+) -> f64 {
+    red.clear_hash();
+    black.clear_hash();
+
+    let limits = SearchLimits {
+        movetime_ms: Some(movetime_ms.max(5)),
+        ..SearchLimits::default()
+    };
+    let mut pos = opening.clone();
+    let mut list = MoveList::new();
+    let mut high_streak = 0u32;
+    let mut last_sign = 0i8;
+
+    for _ in 0..260 {
+        if let Some(res) = adjudicate_turn_start(&mut pos, &mut list) {
+            return res;
+        }
+        let outcome = if pos.side == Color::Red {
+            red.search(&pos, &limits, stop, |_| {})
+        } else {
+            black.search(&pos, &limits, stop, |_| {})
+        };
+        let mv = outcome.bestmove;
+        if mv.is_none() || !list.as_slice().iter().any(|m| m.same_coords(mv)) {
+            return if pos.side == Color::Red { 0.0 } else { 1.0 };
+        }
+        let score_opt = outcome.lines.first().map(|l| l.score_cp);
+        if let Some(res) =
+            update_resign_streak(pos.side, score_opt, &mut high_streak, &mut last_sign)
+        {
+            return res;
+        }
+        pos.make_move(mv);
+    }
+
+    0.5
+}
+
+#[inline]
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Runs normalized Spall SPSA tuning over `SearchParams` using fast in-process self-play.
+pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
+    let weights: Option<Arc<NnueWeights>> = if let Some(ef) = cfg.evalfile {
+        if ef.eq_ignore_ascii_case("none")
+            || ef.eq_ignore_ascii_case("hce")
+            || ef.eq_ignore_ascii_case("<internal>")
+        {
+            None
+        } else {
+            Some(Arc::new(NnueWeights::load_from_file(ef)?))
+        }
+    } else {
+        None
+    };
+
+    let iters = cfg.iters.max(1);
+    let pairs = (cfg.games_per_iter / 2).max(1);
+    let total_games_per_iter = (pairs * 2) as f64;
+    let workers = cfg.concurrency.clamp(1, 32).min(pairs);
+
+    let make_engine = || {
+        let mut eng = SearchEngine::new(SearchConfig {
+            hash_mb: 16,
+            threads: 1,
+            move_overhead_ms: 5,
+            use_nnue: weights.is_some(),
+            ..SearchConfig::default()
+        });
+        eng.set_nnue_weights(weights.clone());
+        eng
+    };
+    let mut engine_pairs: Vec<(SearchEngine, SearchEngine)> = (0..workers)
+        .map(|_| (make_engine(), make_engine()))
+        .collect();
+
+    let big_a = 0.1 * (iters as f64);
+    let alpha = 0.602;
+    let gamma = 0.101;
+    let a0 = 15.0;
+    let tail_start = iters.saturating_sub((iters / 5).max(1));
+
+    let mut theta = SearchParams::default().to_array();
+    let mut tail_sum = [0.0f64; NUM_SEARCH_PARAMS];
+    let mut tail_cnt = 0usize;
+    let mut rng = cfg.seed ^ 0x9e37_79b9_7f4a_7c15;
+    if rng == 0 {
+        rng = 1;
+    }
+
+    println!(
+        "spsa start: iters={iters} games/iter={} movetime={}ms concurrency={workers} seed={} eval={}",
+        pairs * 2,
+        cfg.movetime_ms,
+        cfg.seed,
+        cfg.evalfile.unwrap_or("none")
+    );
+
+    for k in 0..iters {
+        let mut delta = [0.0f64; NUM_SEARCH_PARAMS];
+        let mut theta_plus = [0.0f64; NUM_SEARCH_PARAMS];
+        let mut theta_minus = [0.0f64; NUM_SEARCH_PARAMS];
+        let ck = 1.0 / ((k + 1) as f64).powf(gamma);
+        let ak = a0 / (big_a + (k + 1) as f64).powf(alpha);
+
+        for i in 0..NUM_SEARCH_PARAMS {
+            let s = PARAM_SPECS[i];
+            delta[i] = if (xorshift64(&mut rng) & 1) == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let step = ck * s.c_scale * delta[i];
+            theta_plus[i] = (theta[i] + step).clamp(s.min, s.max);
+            theta_minus[i] = (theta[i] - step).clamp(s.min, s.max);
+        }
+
+        let params_plus = SearchParams::from_array(&theta_plus);
+        let params_minus = SearchParams::from_array(&theta_minus);
+        let next_pair = AtomicUsize::new(0);
+        // Stored scaled by 2 so draws cleanly add 1 without float atomics.
+        let score_plus_x2 = AtomicUsize::new(0);
+        let wins_plus = AtomicUsize::new(0);
+        let draws = AtomicUsize::new(0);
+        let losses_plus = AtomicUsize::new(0);
+
+        thread::scope(|scope| {
+            for (eng_plus, eng_minus) in engine_pairs.iter_mut() {
+                eng_plus.set_search_params(params_plus);
+                eng_minus.set_search_params(params_minus);
+                let np = &next_pair;
+                let sp = &score_plus_x2;
+                let wp = &wins_plus;
+                let da = &draws;
+                let lp = &losses_plus;
+
+                scope.spawn(move || {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    loop {
+                        let pair_idx = np.fetch_add(1, Ordering::Relaxed);
+                        if pair_idx >= pairs {
+                            break;
+                        }
+                        let open_seed = 700_000u64
+                            .wrapping_add((k as u64).wrapping_mul(1009))
+                            .wrapping_add((pair_idx as u64).wrapping_mul(17));
+                        let opening = generate_opening_position(open_seed, 4);
+
+                        let sa = play_inprocess_game(
+                            eng_plus,
+                            eng_minus,
+                            &opening,
+                            cfg.movetime_ms,
+                            &stop,
+                        );
+                        let sb = 1.0
+                            - play_inprocess_game(
+                                eng_minus,
+                                eng_plus,
+                                &opening,
+                                cfg.movetime_ms,
+                                &stop,
+                            );
+
+                        for s in [sa, sb] {
+                            let sx2 = (s * 2.0).round() as usize;
+                            sp.fetch_add(sx2, Ordering::Relaxed);
+                            if sx2 == 2 {
+                                wp.fetch_add(1, Ordering::Relaxed);
+                            } else if sx2 == 0 {
+                                lp.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                da.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let score_plus = (score_plus_x2.load(Ordering::Relaxed) as f64) * 0.5;
+        let score_minus = total_games_per_iter - score_plus;
+        let g = ((score_plus - score_minus) / total_games_per_iter).clamp(-0.5, 0.5);
+
+        for i in 0..NUM_SEARCH_PARAMS {
+            let s = PARAM_SPECS[i];
+            theta[i] = (theta[i] + s.c_scale * (ak / ck) * g * delta[i]).clamp(s.min, s.max);
+        }
+
+        if k >= tail_start {
+            for i in 0..NUM_SEARCH_PARAMS {
+                tail_sum[i] += theta[i];
+            }
+            tail_cnt += 1;
+        }
+
+        if (k + 1) % 25 == 0 || k + 1 == iters || k == 0 {
+            let w = wins_plus.load(Ordering::Relaxed);
+            let d = draws.load(Ordering::Relaxed);
+            let l = losses_plus.load(Ordering::Relaxed);
+            let cur = SearchParams::from_array(&theta);
+            println!(
+                "iter {:4}/{} W-L-D={}-{}-{} g={:+.3} ak/ck={:.3} | {}",
+                k + 1,
+                iters,
+                w,
+                l,
+                d,
+                g,
+                ak / ck,
+                cur.format_rust_literal()
+            );
+        }
+    }
+
+    let final_params = SearchParams::from_array(&theta);
+    let mut tail_arr = theta;
+    if tail_cnt > 0 {
+        for i in 0..NUM_SEARCH_PARAMS {
+            tail_arr[i] = tail_sum[i] / (tail_cnt as f64);
+        }
+    }
+    let tail_params = SearchParams::from_array(&tail_arr);
+    println!("spsa final: {}", final_params.format_rust_literal());
+    println!(
+        "spsa tail_avg ({} iters): {}",
+        tail_cnt,
+        tail_params.format_rust_literal()
+    );
+    Ok(tail_params)
 }
 
 fn erf_approx(x: f64) -> f64 {

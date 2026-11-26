@@ -1,8 +1,8 @@
 //! Xiangqi board state with incremental Zobrist hashing, PST sums, and history tracking.
 
 use crate::attacks::{
-    advisor_attacks, cannon_capture_attacks, elephant_attacks, king_attacks, knight_attackers_to,
-    pawn_attackers_to, rook_attacks,
+    advisor_attacks, cannon_capture_attacks, cannon_threat_attacks, elephant_attacks, king_attacks,
+    knight_attackers_to, knight_attacks, pawn_attackers_to, pawn_attacks, rook_attacks,
 };
 use crate::bitboard::{Bitboard, FILE_MASKS};
 use crate::eval::hce::{pst_eg, pst_mg, PIECE_PHASE};
@@ -322,6 +322,31 @@ impl Position {
     }
 
     /// True if `sq` is attacked by any piece of color `by` (including enemy King step/flying general).
+    /// Computes the union of pseudo-legal attack squares of all pieces belonging to `by`.
+    #[inline]
+    pub fn attacked_squares_by(&self, by: Color) -> Bitboard {
+        let mut out = king_attacks(self.king_sq[by.index()]);
+        for from in self.bb_pieces[Piece::new(by, PieceKind::Advisor).index()] {
+            out |= advisor_attacks(from);
+        }
+        for from in self.bb_pieces[Piece::new(by, PieceKind::Elephant).index()] {
+            out |= elephant_attacks(from, self.occ);
+        }
+        for from in self.bb_pieces[Piece::new(by, PieceKind::Knight).index()] {
+            out |= knight_attacks(from, self.occ);
+        }
+        for from in self.bb_pieces[Piece::new(by, PieceKind::Rook).index()] {
+            out |= rook_attacks(from, self.occ, self.occ_file);
+        }
+        for from in self.bb_pieces[Piece::new(by, PieceKind::Cannon).index()] {
+            out |= cannon_threat_attacks(from, self.occ, self.occ_file);
+        }
+        for from in self.bb_pieces[Piece::new(by, PieceKind::Pawn).index()] {
+            out |= pawn_attacks(by, from);
+        }
+        out
+    }
+
     #[inline]
     pub fn is_square_attacked(&self, sq: Square, by: Color) -> bool {
         let rooks = self.bb_pieces[Piece::new(by, PieceKind::Rook).index()];
@@ -551,6 +576,50 @@ impl Position {
         });
 
         Some(undo)
+    }
+
+    /// Fast O(1) pseudo-legal validation for TT / killer / countermove probes.
+    #[inline]
+    pub fn is_pseudo_legal(&self, mv: Move) -> bool {
+        if mv.is_none() {
+            return false;
+        }
+        let from = mv.from_sq();
+        let to = mv.to_sq();
+        if from == to || from.index() >= NUM_SQUARES || to.index() >= NUM_SQUARES {
+            return false;
+        }
+        let Some(piece) = self.piece_at(from) else {
+            return false;
+        };
+        if piece.color() != self.side {
+            return false;
+        }
+        let cap = self.piece_at(to);
+        if mv.is_capture() != cap.is_some() {
+            return false;
+        }
+        if let Some(c) = cap {
+            if c.color() == self.side || c.kind() == PieceKind::King {
+                return false;
+            }
+        }
+        let attacks = match piece.kind() {
+            PieceKind::King => king_attacks(from),
+            PieceKind::Advisor => advisor_attacks(from),
+            PieceKind::Elephant => elephant_attacks(from, self.occ),
+            PieceKind::Knight => knight_attacks(from, self.occ),
+            PieceKind::Rook => rook_attacks(from, self.occ, self.occ_file),
+            PieceKind::Cannon => {
+                if cap.is_some() {
+                    cannon_capture_attacks(from, self.occ, self.occ_file)
+                } else {
+                    rook_attacks(from, self.occ, self.occ_file)
+                }
+            }
+            PieceKind::Pawn => pawn_attacks(self.side, from),
+        };
+        attacks.contains(to)
     }
 
     #[inline]
@@ -978,6 +1047,70 @@ mod tests {
             }
             assert_eq!(pos.struct_hash, initial_struct);
             assert_eq!(pos.non_pawn_hash, initial_non_pawn);
+        }
+    }
+
+    #[test]
+    fn is_pseudo_legal_matches_generate_pseudo_legal_exactly() {
+        let fens = [
+            START_FEN,
+            "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 b - - 1 2",
+            "3ak4/4a4/9/4R4/9/9/9/9/4p4/3K5 w - - 0 1",
+            "2bakab2/9/4c4/p1p3p1p/4n4/6P2/P1P5P/1C2C4/9/RNBAKABNR w - - 0 1",
+            "4k4/4a4/4P4/9/9/9/9/4C4/9/3AK4 w - - 0 1",
+        ];
+        for fen in fens {
+            let pos = Position::from_fen(fen).unwrap();
+            let mut gen = crate::movegen::MoveList::new();
+            crate::movegen::generate_pseudo_legal(&pos, &mut gen, false);
+            let mut gen_set = std::collections::HashSet::new();
+            for &mv in gen.as_slice() {
+                assert!(
+                    pos.is_pseudo_legal(mv),
+                    "expected pseudo-legal {mv} in {fen}"
+                );
+                gen_set.insert(mv.0);
+            }
+            for f in 0..NUM_SQUARES {
+                let from = Square::from_index_unchecked(f as u8);
+                for t in 0..NUM_SQUARES {
+                    let to = Square::from_index_unchecked(t as u8);
+                    for is_cap in [false, true] {
+                        let mv = Move::new(from, to, is_cap);
+                        let expected = gen_set.contains(&mv.0);
+                        assert_eq!(
+                            pos.is_pseudo_legal(mv),
+                            expected,
+                            "mismatch for {mv} (cap={is_cap}) in {fen}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attacked_squares_by_matches_is_square_attacked_all_squares() {
+        let fens = [
+            START_FEN,
+            "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 b - - 1 2",
+            "3ak4/4a4/9/4R4/9/9/9/9/4p4/3K5 w - - 0 1",
+            "2bakab2/9/4c4/p1p3p1p/4n4/6P2/P1P5P/1C2C4/9/RNBAKABNR w - - 0 1",
+            "4k4/4a4/4P4/9/9/9/9/4C4/9/3AK4 w - - 0 1",
+        ];
+        for fen in fens {
+            let pos = Position::from_fen(fen).unwrap();
+            for by in [Color::Red, Color::Black] {
+                let bb = pos.attacked_squares_by(by);
+                for idx in 0..NUM_SQUARES {
+                    let sq = Square::from_index_unchecked(idx as u8);
+                    assert_eq!(
+                        bb.contains(sq),
+                        pos.is_square_attacked(sq, by),
+                        "attack mismatch for {by:?} sq={sq} in {fen}"
+                    );
+                }
+            }
         }
     }
 }

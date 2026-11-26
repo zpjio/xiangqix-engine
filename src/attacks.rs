@@ -20,16 +20,25 @@ pub struct AttackTables {
     /// Rank sliding attacks indexed by `[file][9-bit rank_occ]`.
     pub rank_rook: [[u16; 512]; 9],
     pub rank_cannon_cap: [[u16; 512]; 9],
+    pub rank_cannon_threat: [[u16; 512]; 9],
     /// File sliding attacks indexed by `[rank][10-bit file_occ]`.
     pub file_rook: [[u16; 1024]; 10],
     pub file_cannon_cap: [[u16; 1024]; 10],
+    pub file_cannon_threat: [[u16; 1024]; 10],
     /// Expands a 10-bit file mask into file 0 of a standard `Bitboard`.
     pub file_expand: [Bitboard; 1024],
 }
 
 pub static TABLES: AttackTables = AttackTables::init();
 
-const fn slide_line(pos: usize, len: usize, occ_mask: usize, cannon_capture: bool) -> u16 {
+#[derive(Clone, Copy)]
+enum SlideMode {
+    Rook,
+    CannonCapture,
+    CannonThreat,
+}
+
+const fn slide_line(pos: usize, len: usize, occ_mask: usize, mode: SlideMode) -> u16 {
     const DIRS: [isize; 2] = [-1, 1];
     let mut out = 0u16;
     let mut d = 0usize;
@@ -40,18 +49,35 @@ const fn slide_line(pos: usize, len: usize, occ_mask: usize, cannon_capture: boo
         while cur >= 0 && cur < len as isize {
             let bit = 1usize << (cur as usize);
             let occupied = (occ_mask & bit) != 0;
-            if !cannon_capture {
-                out |= bit as u16;
-                if occupied {
-                    break;
+            match mode {
+                SlideMode::Rook => {
+                    out |= bit as u16;
+                    if occupied {
+                        break;
+                    }
                 }
-            } else if !jumped {
-                if occupied {
-                    jumped = true;
+                SlideMode::CannonCapture => {
+                    if !jumped {
+                        if occupied {
+                            jumped = true;
+                        }
+                    } else if occupied {
+                        out |= bit as u16;
+                        break;
+                    }
                 }
-            } else if occupied {
-                out |= bit as u16;
-                break;
+                SlideMode::CannonThreat => {
+                    if !jumped {
+                        if occupied {
+                            jumped = true;
+                        }
+                    } else {
+                        out |= bit as u16;
+                        if occupied {
+                            break;
+                        }
+                    }
+                }
             }
             cur += dir;
         }
@@ -93,8 +119,10 @@ impl AttackTables {
             knight_rev_len: [0; NUM_SQUARES],
             rank_rook: [[0; 512]; 9],
             rank_cannon_cap: [[0; 512]; 9],
+            rank_cannon_threat: [[0; 512]; 9],
             file_rook: [[0; 1024]; 10],
             file_cannon_cap: [[0; 1024]; 10],
+            file_cannon_threat: [[0; 1024]; 10],
             file_expand: [Bitboard::EMPTY; 1024],
         };
 
@@ -116,8 +144,11 @@ impl AttackTables {
         while f < FILES as usize {
             let mut occ = 0usize;
             while occ < 512 {
-                t.rank_rook[f][occ] = slide_line(f, FILES as usize, occ, false);
-                t.rank_cannon_cap[f][occ] = slide_line(f, FILES as usize, occ, true);
+                t.rank_rook[f][occ] = slide_line(f, FILES as usize, occ, SlideMode::Rook);
+                t.rank_cannon_cap[f][occ] =
+                    slide_line(f, FILES as usize, occ, SlideMode::CannonCapture);
+                t.rank_cannon_threat[f][occ] =
+                    slide_line(f, FILES as usize, occ, SlideMode::CannonThreat);
                 occ += 1;
             }
             f += 1;
@@ -126,8 +157,11 @@ impl AttackTables {
         while r < RANKS as usize {
             let mut occ = 0usize;
             while occ < 1024 {
-                t.file_rook[r][occ] = slide_line(r, RANKS as usize, occ, false);
-                t.file_cannon_cap[r][occ] = slide_line(r, RANKS as usize, occ, true);
+                t.file_rook[r][occ] = slide_line(r, RANKS as usize, occ, SlideMode::Rook);
+                t.file_cannon_cap[r][occ] =
+                    slide_line(r, RANKS as usize, occ, SlideMode::CannonCapture);
+                t.file_cannon_threat[r][occ] =
+                    slide_line(r, RANKS as usize, occ, SlideMode::CannonThreat);
                 occ += 1;
             }
             r += 1;
@@ -303,35 +337,50 @@ const fn offset_sq(file: i8, rank: i8, df: i8, dr: i8) -> Option<Square> {
 }
 
 #[inline]
-pub fn rook_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
+fn sliding_attacks(
+    sq: Square,
+    occ: Bitboard,
+    occ_file: Bitboard,
+    rank_table: &[[u16; 512]; 9],
+    file_table: &[[u16; 1024]; 10],
+) -> Bitboard {
     let t = &TABLES;
     let r = sq.rank() as usize;
     let f = sq.file() as usize;
     let rank_shift = (r * FILES as usize) as u32;
     let rank_occ = ((occ.0 >> rank_shift) & 0x1ff) as usize;
-    let rank_mask = (t.rank_rook[f][rank_occ] as u128) << rank_shift;
+    let rank_mask = (rank_table[f][rank_occ] as u128) << rank_shift;
 
     let file_shift = (f * RANKS as usize) as u32;
     let file_occ = ((occ_file.0 >> file_shift) & 0x3ff) as usize;
-    let file_mask = t.file_expand[t.file_rook[r][file_occ] as usize].0 << f;
+    let file_mask = t.file_expand[file_table[r][file_occ] as usize].0 << f;
 
     Bitboard(rank_mask | file_mask)
 }
 
 #[inline]
+pub fn rook_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
+    let t = &TABLES;
+    sliding_attacks(sq, occ, occ_file, &t.rank_rook, &t.file_rook)
+}
+
+#[inline]
 pub fn cannon_capture_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
     let t = &TABLES;
-    let r = sq.rank() as usize;
-    let f = sq.file() as usize;
-    let rank_shift = (r * FILES as usize) as u32;
-    let rank_occ = ((occ.0 >> rank_shift) & 0x1ff) as usize;
-    let rank_mask = (t.rank_cannon_cap[f][rank_occ] as u128) << rank_shift;
+    sliding_attacks(sq, occ, occ_file, &t.rank_cannon_cap, &t.file_cannon_cap)
+}
 
-    let file_shift = (f * RANKS as usize) as u32;
-    let file_occ = ((occ_file.0 >> file_shift) & 0x3ff) as usize;
-    let file_mask = t.file_expand[t.file_cannon_cap[r][file_occ] as usize].0 << f;
-
-    Bitboard(rank_mask | file_mask)
+/// Forward cannon attack threats including empty squares behind a screen up to first blocker.
+#[inline]
+pub fn cannon_threat_attacks(sq: Square, occ: Bitboard, occ_file: Bitboard) -> Bitboard {
+    let t = &TABLES;
+    sliding_attacks(
+        sq,
+        occ,
+        occ_file,
+        &t.rank_cannon_threat,
+        &t.file_cannon_threat,
+    )
 }
 
 #[inline]

@@ -43,12 +43,26 @@ NUM_SQUARES = 90
 FEATURES_PER_BUCKET = NUM_PIECES * NUM_SQUARES  # 1260
 NUM_FEATURES = NUM_BUCKETS * FEATURES_PER_BUCKET  # 7560
 L1_SIZE = 256
+SUPPORTED_L1_SIZES = (256, 384, 512)
 QA = 255
 QB = 64
 EVAL_SCALE = 400
 XQNN_MAGIC = b"XQNN"
 XQNN_VERSION = 1
-XQNN_V1_FILE_LEN = 3_879_500
+
+
+def xqnn_v1_file_len(l1_size: int) -> int:
+    return (
+        36
+        + (l1_size * 2)
+        + (NUM_FEATURES * l1_size * 2)
+        + (NUM_OUTPUT_BUCKETS * l1_size * 2) * 2
+        + (NUM_OUTPUT_BUCKETS * 4)
+        + 8
+    )
+
+
+XQNN_V1_FILE_LEN = xqnn_v1_file_len(L1_SIZE)
 
 PIECE_TO_IDX = {
     "K": 0,
@@ -347,22 +361,25 @@ def load_or_cache_raw(
 
 
 class HalfKaScreluNet(nn.Module):
-    def __init__(self, use_factorizer: bool = False) -> None:
+    def __init__(self, use_factorizer: bool = False, l1_size: int = L1_SIZE) -> None:
         super().__init__()
-        self.ft = nn.EmbeddingBag(NUM_FEATURES + 1, L1_SIZE, mode="sum", padding_idx=NUM_FEATURES)
+        if l1_size not in SUPPORTED_L1_SIZES:
+            raise ValueError(f"unsupported l1_size={l1_size}, expected one of {SUPPORTED_L1_SIZES}")
+        self.l1_size = l1_size
+        self.ft = nn.EmbeddingBag(NUM_FEATURES + 1, l1_size, mode="sum", padding_idx=NUM_FEATURES)
         self.ft_shared: Optional[nn.EmbeddingBag] = (
             nn.EmbeddingBag(
                 FEATURES_PER_BUCKET + 1,
-                L1_SIZE,
+                l1_size,
                 mode="sum",
                 padding_idx=FEATURES_PER_BUCKET,
             )
             if use_factorizer
             else None
         )
-        self.l1_bias = nn.Parameter(torch.zeros(L1_SIZE))
-        self.l2_us = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, L1_SIZE))
-        self.l2_them = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, L1_SIZE))
+        self.l1_bias = nn.Parameter(torch.zeros(l1_size))
+        self.l2_us = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, l1_size))
+        self.l2_them = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, l1_size))
         self.l2_bias = nn.Parameter(torch.zeros(NUM_OUTPUT_BUCKETS))
 
         with torch.no_grad():
@@ -431,7 +448,7 @@ def export_xqnn_v1(model: HalfKaScreluNet, out_path: pathlib.Path) -> Tuple[np.n
         XQNN_VERSION,
         NUM_BUCKETS,
         NUM_FEATURES,
-        L1_SIZE,
+        model.l1_size,
         NUM_OUTPUT_BUCKETS,
         QA,
         QB,
@@ -447,7 +464,8 @@ def export_xqnn_v1(model: HalfKaScreluNet, out_path: pathlib.Path) -> Tuple[np.n
     )
     checksum = fnv1a_64(payload)
     blob = payload + struct.pack("<Q", checksum)
-    assert len(blob) == XQNN_V1_FILE_LEN, f"unexpected size {len(blob)}"
+    expected_len = xqnn_v1_file_len(model.l1_size)
+    assert len(blob) == expected_len, f"unexpected size {len(blob)} != {expected_len}"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
@@ -498,6 +516,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--data", nargs="*", default=[], help="One or more EPD dataset files")
     p.add_argument("--cache", default="", help="Optional .npz cache path (load if exists, else build)")
     p.add_argument("--out", required=True, help="Output .xqnn v1 file path")
+    p.add_argument(
+        "--l1-size",
+        type=int,
+        default=L1_SIZE,
+        choices=list(SUPPORTED_L1_SIZES),
+        help="Hidden accumulator width L1 per perspective (256, 384, or 512)",
+    )
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=16384)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -648,7 +673,7 @@ def main() -> int:
         train_n = len(ob_train_np)
         log(
             f"loaded raw={n:,} train={train_n:,} val={val_n:,} source={src_tag} "
-            f"in {time.time() - t0:.2f}s (device={device}, ts={args.teacher_scale}, "
+            f"in {time.time() - t0:.2f}s (device={device}, l1={args.l1_size}, ts={args.teacher_scale}, "
             f"loss_p={args.loss_power}, gpu_res={args.gpu_resident}, "
             f"factorizer={args.factorizer}, swa={args.swa_epochs})"
         )
@@ -682,7 +707,7 @@ def main() -> int:
                 res_val = res_val.to(device)
                 has_cp_val = has_cp_val.to(device)
 
-        model = HalfKaScreluNet(use_factorizer=args.factorizer).to(device)
+        model = HalfKaScreluNet(use_factorizer=args.factorizer, l1_size=args.l1_size).to(device)
         if args.resume:
             try:
                 state = torch.load(args.resume, map_location="cpu", weights_only=True)
@@ -910,8 +935,9 @@ def main() -> int:
             feats = row[row < NUM_FEATURES]
             acc = l1_b_q.astype(np.int32) + l1_w_q[feats].sum(axis=0, dtype=np.int32)
             max_acc = max(max_acc, int(np.max(np.abs(acc))))
+        file_len = xqnn_v1_file_len(args.l1_size)
         log(
-            f"exported {out_path} ({XQNN_V1_FILE_LEN} bytes, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)"
+            f"exported {out_path} ({file_len} bytes, l1={args.l1_size}, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)"
         )
 
         if args.verify_bin:

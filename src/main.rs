@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use xiangqix_engine::eval::nnue::run_nnue_tune;
-use xiangqix_engine::matchplay::{run_sprt, MatchLimit, SprtConfig};
+use xiangqix_engine::matchplay::{run_sprt, run_spsa, MatchLimit, SprtConfig, SpsaConfig};
 use xiangqix_engine::movegen::perft;
 use xiangqix_engine::search::{SearchConfig, SearchEngine};
 use xiangqix_engine::tuning::{run_datagen, run_texel_tune};
@@ -27,6 +27,26 @@ fn positional_args(args: &[String], flags_with_val: &[&str]) -> Vec<String> {
     out
 }
 
+fn parse_tc_flag(s: &str) -> Result<(u64, u64), String> {
+    if let Some((b, inc)) = s.split_once('+') {
+        let base_ms = b
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --tc base ms: '{s}'"))?;
+        let inc_ms = inc
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --tc inc ms: '{s}'"))?;
+        Ok((base_ms.max(50), inc_ms))
+    } else {
+        let base_ms = s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --tc value (expected base_ms+inc_ms): '{s}'"))?;
+        Ok((base_ms.max(50), 0))
+    }
+}
+
 fn print_help() {
     println!("{ENGINE_DISPLAY_NAME}");
     println!("Usage:");
@@ -34,8 +54,9 @@ fn print_help() {
     println!("  xiangqix-engine bench [depth] [threads] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine perft [depth]");
     println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
-    println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--games N] [--movetime MS | --nodes N] [--threads T] [--concurrency C]");
-    println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--evalfile <net.xqnn>] [--out <file>]");
+    println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
+    println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
+    println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--evalfile <net.xqnn>] [--out <file>]");
     println!("  xiangqix-engine tune --data <file> [--epochs N]");
     println!("  xiangqix-engine tune-nnue --data <file> [--epochs N] [--out <net.xqnn>]");
 }
@@ -141,7 +162,15 @@ fn main() -> ExitCode {
             let concurrency = parse_flag(&args, "--concurrency")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(4);
-            let limit = if let Some(nodes) =
+            let limit = if let Some(tc_str) = parse_flag(&args, "--tc") {
+                match parse_tc_flag(&tc_str) {
+                    Ok((base_ms, inc_ms)) => MatchLimit::TimeControl { base_ms, inc_ms },
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if let Some(nodes) =
                 parse_flag(&args, "--nodes").and_then(|s| s.parse::<u64>().ok())
             {
                 MatchLimit::Nodes(nodes)
@@ -165,6 +194,35 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        Some("spsa") => {
+            let evalfile = parse_flag(&args[1..], "--evalfile");
+            let iters = parse_flag(&args, "--iters")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(500);
+            let games_per_iter = parse_flag(&args, "--games-per-iter")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(32);
+            let movetime_ms = parse_flag(&args, "--movetime")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(25);
+            let concurrency = parse_flag(&args, "--concurrency")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(16);
+            let seed = parse_flag(&args, "--seed")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(42);
+            if let Err(e) = run_spsa(SpsaConfig {
+                evalfile: evalfile.as_deref(),
+                iters,
+                games_per_iter,
+                movetime_ms,
+                concurrency,
+                seed,
+            }) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         Some("datagen") => {
             let evalfile = parse_flag(&args[1..], "--evalfile");
             let games = parse_flag(&args, "--games")
@@ -176,8 +234,12 @@ fn main() -> ExitCode {
             let concurrency = parse_flag(&args, "--concurrency")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(4);
+            let seed = parse_flag(&args, "--seed")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(100_003);
             let out = parse_flag(&args, "--out").unwrap_or_else(|| "datagen.epd".to_string());
-            if let Err(e) = run_datagen(games, nodes, concurrency, &out, evalfile.as_deref()) {
+            if let Err(e) = run_datagen(games, nodes, concurrency, &out, evalfile.as_deref(), seed)
+            {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
