@@ -9,7 +9,7 @@ use std::thread;
 use crate::eval::NnueWeights;
 use crate::movegen::{generate_legal, MoveList};
 use crate::position::{Position, RepetitionKind};
-use crate::search::params::{NUM_SEARCH_PARAMS, PARAM_SPECS};
+use crate::search::params::{ParamGroup, NUM_SEARCH_PARAMS};
 use crate::search::{SearchConfig, SearchEngine, SearchLimits, SearchParams};
 use crate::tuning::generate_opening_position;
 use crate::types::{Color, Move, MATE_THRESHOLD};
@@ -193,6 +193,7 @@ pub struct SpsaConfig<'a> {
     pub movetime_ms: u64,
     pub concurrency: usize,
     pub seed: u64,
+    pub group: ParamGroup,
 }
 
 impl Drop for UciSubprocess {
@@ -399,7 +400,7 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
     let iters = cfg.iters.max(1);
     let pairs = (cfg.games_per_iter / 2).max(1);
     let total_games_per_iter = (pairs * 2) as f64;
-    let workers = cfg.concurrency.clamp(1, 32).min(pairs);
+    let workers = cfg.concurrency.clamp(1, 64).min(pairs);
 
     let make_engine = || {
         let mut eng = SearchEngine::new(SearchConfig {
@@ -416,11 +417,12 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
         .map(|_| (make_engine(), make_engine()))
         .collect();
 
-    let big_a = 0.1 * (iters as f64);
+    let big_a = (0.1 * (iters as f64)).max(10.0);
     let alpha = 0.602;
     let gamma = 0.101;
-    let a0 = 15.0;
+    let a0 = 12.0;
     let tail_start = iters.saturating_sub((iters / 5).max(1));
+    let active = cfg.group.active_indices();
 
     let mut theta = SearchParams::default().to_array();
     let mut tail_sum = [0.0f64; NUM_SEARCH_PARAMS];
@@ -431,7 +433,9 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
     }
 
     println!(
-        "spsa start: iters={iters} games/iter={} movetime={}ms concurrency={workers} seed={} eval={}",
+        "spsa start: group={} ({} params) iters={iters} games/iter={} movetime={}ms concurrency={workers} seed={} eval={}",
+        cfg.group.name(),
+        active.len(),
         pairs * 2,
         cfg.movetime_ms,
         cfg.seed,
@@ -440,13 +444,13 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
 
     for k in 0..iters {
         let mut delta = [0.0f64; NUM_SEARCH_PARAMS];
-        let mut theta_plus = [0.0f64; NUM_SEARCH_PARAMS];
-        let mut theta_minus = [0.0f64; NUM_SEARCH_PARAMS];
+        let mut theta_plus = theta;
+        let mut theta_minus = theta;
         let ck = 1.0 / ((k + 1) as f64).powf(gamma);
         let ak = a0 / (big_a + (k + 1) as f64).powf(alpha);
 
-        for i in 0..NUM_SEARCH_PARAMS {
-            let s = PARAM_SPECS[i];
+        for &i in active {
+            let s = crate::search::params::PARAM_SPECS[i];
             delta[i] = if (xorshift64(&mut rng) & 1) == 0 {
                 1.0
             } else {
@@ -524,13 +528,13 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
         let score_minus = total_games_per_iter - score_plus;
         let g = ((score_plus - score_minus) / total_games_per_iter).clamp(-0.5, 0.5);
 
-        for i in 0..NUM_SEARCH_PARAMS {
-            let s = PARAM_SPECS[i];
+        for &i in active {
+            let s = crate::search::params::PARAM_SPECS[i];
             theta[i] = (theta[i] + s.c_scale * (ak / ck) * g * delta[i]).clamp(s.min, s.max);
         }
 
         if k >= tail_start {
-            for i in 0..NUM_SEARCH_PARAMS {
+            for &i in active {
                 tail_sum[i] += theta[i];
             }
             tail_cnt += 1;
@@ -558,7 +562,7 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
     let final_params = SearchParams::from_array(&theta);
     let mut tail_arr = theta;
     if tail_cnt > 0 {
-        for i in 0..NUM_SEARCH_PARAMS {
+        for &i in active {
             tail_arr[i] = tail_sum[i] / (tail_cnt as f64);
         }
     }
@@ -586,7 +590,7 @@ fn erf_approx(x: f64) -> f64 {
 
 pub fn run_sprt(cfg: SprtConfig<'_>) -> Result<(), String> {
     let pairs = (cfg.games / 2).max(1);
-    let workers = cfg.concurrency.clamp(1, 16).min(pairs);
+    let workers = cfg.concurrency.clamp(1, 64).min(pairs);
     let next_pair = AtomicUsize::new(0);
 
     // Pentanomial buckets for engine1 score per pair: [0.0, 0.5, 1.0, 1.5, 2.0]

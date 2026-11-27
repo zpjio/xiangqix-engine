@@ -7,7 +7,9 @@ use std::thread;
 use crate::bitboard::Bitboard;
 use crate::book::{OpeningBook, DEFAULT_BOOK};
 use crate::eval::{FinnyTable, HceEvaluator, NnueAccumulator, NnueWeights};
-use crate::movegen::{generate_legal, generate_pseudo_legal, MoveList, MAX_MOVES};
+use crate::movegen::{
+    generate_legal, generate_pseudo_legal, generate_pseudo_legal_evasions, MoveList, MAX_MOVES,
+};
 use crate::position::{Position, RepetitionKind};
 use crate::search::ordering::{
     pick_next, score_captures, score_moves, MovePicker, SearchHeuristics,
@@ -582,39 +584,42 @@ impl SearchEngine {
             let mut prev_pv_moves = vec![Move::NONE; active_pvs];
             let mut prev_best = Move::NONE;
             let mut prev_main_score = 0i32;
+            let mut avg_score: Option<f64> = None;
+            let mut last_bm_changed = false;
+            let mut last_score_drop = 0i32;
+            let mut last_fail_low = false;
             let mut stability = 0u32;
+            let mut last_iter_best_frac: Option<f64> = None;
 
             for depth in 1..=tm.max_depth() {
                 let cur_nodes = worker.effective_total_nodes();
-                let mut scale_pct = if depth <= 4 {
+                let scale_pct = if depth <= 4 {
                     100
-                } else if best_lines.first().and_then(|l| l.pv.first()).copied() != Some(prev_best)
-                    || best_lines
-                        .first()
-                        .is_some_and(|l| l.score_cp <= prev_main_score - 35)
-                {
-                    145
-                } else if stability >= 5 {
-                    75
                 } else {
-                    100
-                };
-                if depth > 4 && !prev_best.is_none() {
-                    let tot_root_nodes: u64 = worker.root_move_nodes
-                        [..root_moves.len.min(MAX_MOVES)]
-                        .iter()
-                        .sum();
-                    if tot_root_nodes > 0 {
-                        if let Some(ri) = root_moves.as_slice().iter().position(|&m| m == prev_best)
-                        {
-                            let best_frac =
-                                (worker.root_move_nodes[ri] as f64) / (tot_root_nodes as f64);
-                            let node_scale_pct =
-                                (150.0 - best_frac * 90.0).round().clamp(60.0, 150.0) as u64;
-                            scale_pct = ((scale_pct * node_scale_pct) / 100).clamp(50, 180);
-                        }
+                    let mut scale = 1.0f64;
+                    let avg_drop = avg_score.map_or(0, |a| (a.round() as i32) - prev_main_score);
+                    let drop = last_score_drop.max(avg_drop);
+                    if drop > 15 {
+                        scale *= (1.0 + (drop as f64) * 0.008).clamp(1.0, 1.65);
+                    } else if drop < -30 {
+                        scale *= 0.90;
                     }
-                }
+                    if last_bm_changed {
+                        scale *= 1.30;
+                    } else if last_fail_low {
+                        scale *= 1.20;
+                    } else if stability >= 7 {
+                        scale *= 0.72;
+                    } else if stability >= 5 {
+                        scale *= 0.80;
+                    } else if stability >= 3 {
+                        scale *= 0.90;
+                    }
+                    if let Some(best_frac) = last_iter_best_frac {
+                        scale *= (1.45 - best_frac * 0.85).clamp(0.65, 1.45);
+                    }
+                    (scale * 100.0).round().clamp(40.0, 220.0) as u64
+                };
 
                 if depth > 1
                     && tm.should_stop_soft_scaled(depth, cur_nodes, stop_flag.as_ref(), scale_pct)
@@ -625,6 +630,8 @@ impl SearchEngine {
                 // Never abort depth 1 so at least 1 complete iteration is produced.
                 worker.allow_abort = depth > 1;
                 worker.root_depth = depth as usize;
+                worker.root_move_nodes.fill(0);
+                let mut iter_fail_low = false;
                 let mut excluded = Vec::with_capacity(active_pvs);
                 let mut iter_lines = Vec::with_capacity(active_pvs);
 
@@ -655,6 +662,9 @@ impl SearchEngine {
                             break (mv, sc);
                         }
                         if sc <= alpha && alpha > -INF_SCORE {
+                            if pv_idx == 0 {
+                                iter_fail_low = true;
+                            }
                             beta = (alpha + beta) / 2;
                             delta = delta * 2 + 10;
                             alpha = if delta >= 800 {
@@ -736,11 +746,41 @@ impl SearchEngine {
                 }
                 if let Some(first) = iter_lines.first() {
                     let cur_bm = first.pv.first().copied().unwrap_or(Move::NONE);
-                    if cur_bm == prev_best && !cur_bm.is_none() {
-                        stability += 1;
+                    last_bm_changed = !prev_best.is_none() && cur_bm != prev_best;
+                    last_score_drop = if !prev_best.is_none()
+                        && prev_main_score.abs() < MATE_THRESHOLD
+                        && first.score_cp.abs() < MATE_THRESHOLD
+                    {
+                        prev_main_score - first.score_cp
                     } else {
-                        stability = 0;
+                        0
+                    };
+                    last_fail_low = iter_fail_low;
+                    if first.score_cp.abs() < MATE_THRESHOLD {
+                        avg_score = Some(match avg_score {
+                            Some(a) => 0.5 * a + 0.5 * (first.score_cp as f64),
+                            None => first.score_cp as f64,
+                        });
                     }
+                    stability = if !cur_bm.is_none() && cur_bm == prev_best {
+                        stability + 1
+                    } else {
+                        0
+                    };
+                    let tot_root_nodes: u64 = worker.root_move_nodes
+                        [..root_moves.len.min(MAX_MOVES)]
+                        .iter()
+                        .sum();
+                    last_iter_best_frac = if tot_root_nodes > 0 && !cur_bm.is_none() {
+                        root_moves
+                            .as_slice()
+                            .iter()
+                            .position(|&m| m == cur_bm)
+                            .filter(|&ri| ri < MAX_MOVES)
+                            .map(|ri| (worker.root_move_nodes[ri] as f64) / (tot_root_nodes as f64))
+                    } else {
+                        None
+                    };
                     prev_best = cur_bm;
                     prev_main_score = first.score_cp;
                 }
@@ -753,6 +793,17 @@ impl SearchEngine {
                     on_line(first);
                 }
                 best_lines = iter_lines;
+
+                if root_moves.len == 1
+                    && depth >= 4
+                    && !limits.infinite
+                    && !tm.is_pondering()
+                    && limits.depth.is_none()
+                    && limits.nodes.is_none()
+                    && limits.movetime_ms.is_none()
+                {
+                    break;
+                }
 
                 if let Some(target_mate) = limits.mate {
                     if best_lines
@@ -1504,7 +1555,7 @@ impl<'a> SearchWorker<'a> {
         } else if ply >= 4 && self.eval_stack[ply - 4] != EVAL_NONE_I32 {
             corrected_static_eval > self.eval_stack[ply - 4]
         } else {
-            false
+            true
         };
 
         // Reverse Futility Pruning (with Improving margin; guard depth == 1 bare-king stalemate)
@@ -1663,6 +1714,7 @@ impl<'a> SearchWorker<'a> {
             prev_info,
             prev2_info,
             prev4_info,
+            in_check,
         );
 
         let orig_alpha = alpha;
@@ -1683,23 +1735,29 @@ impl<'a> SearchWorker<'a> {
             let moved_piece = pos.piece_at(mv.from_sq()).expect("moved piece");
             let victim_kind = pos.piece_at(mv.to_sq()).map(|p| p.kind());
             let is_cap = victim_kind.is_some();
-            let cap_hist = if let Some(vk) = victim_kind {
-                self.heuristics.cap_history[moved_piece.index()][mv.to_sq().index()][vk.index()]
+            let (cap_hist, quiet_hist) = if !in_check {
+                if let Some(vk) = victim_kind {
+                    (
+                        self.heuristics.cap_history[moved_piece.index()][mv.to_sq().index()]
+                            [vk.index()],
+                        0,
+                    )
+                } else {
+                    (
+                        0,
+                        self.heuristics.quiet_history_score(
+                            moved_piece.index(),
+                            mv.from_sq().index(),
+                            mv.to_sq().index(),
+                            picker.opp_threats().unwrap_or(Bitboard::EMPTY),
+                            prev_info,
+                            prev2_info,
+                            prev4_info,
+                        ),
+                    )
+                }
             } else {
-                0
-            };
-            let quiet_hist = if is_cap {
-                0
-            } else {
-                self.heuristics.quiet_history_score(
-                    moved_piece.index(),
-                    mv.from_sq().index(),
-                    mv.to_sq().index(),
-                    picker.opp_threats().unwrap_or(Bitboard::EMPTY),
-                    prev_info,
-                    prev2_info,
-                    prev4_info,
-                )
+                (0, 0)
             };
             let can_prune = !pv_node
                 && !in_check
@@ -1747,7 +1805,7 @@ impl<'a> SearchWorker<'a> {
             let mut extension = 0i32;
             if mv == tt_move
                 && singular_excluded.is_none()
-                && depth >= 7
+                && depth >= 6
                 && ply > 0
                 && ply < (self.root_depth * 2).min(MAX_PLY - 4)
                 && !in_check
@@ -1924,7 +1982,7 @@ impl<'a> SearchWorker<'a> {
                         self.pv.update(ply, mv);
                     }
                     if score >= beta {
-                        let bonus = (16 * depth * depth).min(4096);
+                        let bonus = (240 * depth - 160).clamp(32, 2560);
                         if let Some(vk) = victim_kind {
                             self.heuristics.update_capture_history(
                                 moved_piece.index(),
@@ -1960,6 +2018,10 @@ impl<'a> SearchWorker<'a> {
                                     threats,
                                     -bonus,
                                 );
+                            }
+                            for &(cp, cto, cvk) in caps_tried.iter().take(cap_len) {
+                                self.heuristics
+                                    .update_capture_history(cp, cto, cvk, -bonus / 2);
                             }
                             if let Some((pp, pt)) = prev_info {
                                 self.heuristics.record_countermove(pp, pt, mv);
@@ -2120,8 +2182,9 @@ impl<'a> SearchWorker<'a> {
         let mut best_move = Move::NONE;
         let mut legal_count = 0usize;
 
-        let try_qsearch_tt =
-            !in_check && !tt_move.is_none() && tt_move.is_capture() && pos.is_pseudo_legal(tt_move);
+        let try_qsearch_tt = !tt_move.is_none()
+            && (in_check || tt_move.is_capture())
+            && pos.is_pseudo_legal(tt_move);
         if try_qsearch_tt {
             if let Some(score) = self.eval_qsearch_move(pos, tt_move, alpha, beta, ply, pv_node) {
                 if self.aborted {
@@ -2152,7 +2215,11 @@ impl<'a> SearchWorker<'a> {
         }
 
         let mut moves = MoveList::new();
-        generate_pseudo_legal(pos, &mut moves, !in_check);
+        if in_check {
+            generate_pseudo_legal_evasions(pos, &mut moves);
+        } else {
+            generate_pseudo_legal(pos, &mut moves, true);
+        }
         let mut scores = [0i32; MAX_MOVES];
         score_captures(
             pos,
@@ -2161,6 +2228,17 @@ impl<'a> SearchWorker<'a> {
             if try_qsearch_tt { Move::NONE } else { tt_move },
             self.heuristics,
         );
+        if in_check {
+            let skip_tt = if try_qsearch_tt { Move::NONE } else { tt_move };
+            for (&mv, score_slot) in moves.as_slice().iter().zip(scores.iter_mut()) {
+                if !mv.is_capture() && mv != skip_tt {
+                    if let Some(mover) = pos.piece_at(mv.from_sq()) {
+                        *score_slot =
+                            self.heuristics.history[mover.index()][mv.to_sq().index()][0][0] as i32;
+                    }
+                }
+            }
+        }
 
         for i in 0..moves.len {
             pick_next(&mut moves, &mut scores, i);

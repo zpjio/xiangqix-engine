@@ -11,6 +11,60 @@ pub struct ParamSpec {
 
 pub const NUM_SEARCH_PARAMS: usize = 20;
 
+const ALL_PARAM_INDICES: [usize; NUM_SEARCH_PARAMS] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+];
+const NODE_PRUNE_INDICES: [usize; 5] = [0, 1, 2, 3, 4];
+const PRUNING_INDICES: [usize; 5] = [7, 8, 9, 10, 11];
+const LMR_INDICES: [usize; 4] = [12, 13, 14, 15];
+const TACTICAL_INDICES: [usize; 6] = [5, 6, 16, 17, 18, 19];
+
+/// Named parameter subsets for low-variance grouped SPSA tuning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ParamGroup {
+    #[default]
+    All,
+    Lmr,
+    Pruning,
+    NodePrune,
+    Tactical,
+}
+
+impl ParamGroup {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "lmr" => Ok(Self::Lmr),
+            "pruning" => Ok(Self::Pruning),
+            "node_prune" => Ok(Self::NodePrune),
+            "tactical" => Ok(Self::Tactical),
+            other => Err(format!(
+                "invalid --group '{other}' (expected all|lmr|pruning|node_prune|tactical)"
+            )),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Lmr => "lmr",
+            Self::Pruning => "pruning",
+            Self::NodePrune => "node_prune",
+            Self::Tactical => "tactical",
+        }
+    }
+
+    pub const fn active_indices(self) -> &'static [usize] {
+        match self {
+            Self::All => &ALL_PARAM_INDICES,
+            Self::NodePrune => &NODE_PRUNE_INDICES,
+            Self::Pruning => &PRUNING_INDICES,
+            Self::Lmr => &LMR_INDICES,
+            Self::Tactical => &TACTICAL_INDICES,
+        }
+    }
+}
+
 pub const PARAM_SPECS: [ParamSpec; NUM_SEARCH_PARAMS] = [
     ParamSpec {
         name: "rfp_depth_mul",
@@ -174,10 +228,10 @@ impl Default for SearchParams {
             hp_depth_mul: 4096,
             quiet_see_mul: 35,
             cap_see_mul: 110,
-            lmr_base_x100: 70,
-            lmr_div_x100: 215,
-            lmr_hist_div: 14_336,
-            lmr_deeper_base: 40,
+            lmr_base_x100: 104,
+            lmr_div_x100: 224,
+            lmr_hist_div: 14_536,
+            lmr_deeper_base: 33,
             se_beta_x10: 20,
             se_double_margin: 20,
             corr_div: 320,
@@ -294,5 +348,26 @@ mod tests {
             + (6.0f64).ln() * (8.0f64).ln() / ((def.lmr_div_x100 as f64) / 100.0))
             as i32;
         assert_eq!(lmr[6][8], expected_d6_m8);
+    }
+
+    #[test]
+    fn param_groups_partition_all_search_params() {
+        let mut seen = [false; NUM_SEARCH_PARAMS];
+        for g in [
+            ParamGroup::NodePrune,
+            ParamGroup::Pruning,
+            ParamGroup::Lmr,
+            ParamGroup::Tactical,
+        ] {
+            for &idx in g.active_indices() {
+                assert!(!seen[idx], "duplicate param index {idx} in {:?}", g);
+                seen[idx] = true;
+            }
+        }
+        assert!(seen.iter().all(|&x| x));
+        assert_eq!(ParamGroup::All.active_indices().len(), NUM_SEARCH_PARAMS);
+        assert_eq!(ParamGroup::parse("LMR"), Ok(ParamGroup::Lmr));
+        assert_eq!(ParamGroup::parse("node_prune"), Ok(ParamGroup::NodePrune));
+        assert!(ParamGroup::parse("invalid_group").is_err());
     }
 }

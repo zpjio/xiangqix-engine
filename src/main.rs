@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use xiangqix_engine::eval::nnue::run_nnue_tune;
 use xiangqix_engine::matchplay::{run_sprt, run_spsa, MatchLimit, SprtConfig, SpsaConfig};
 use xiangqix_engine::movegen::perft;
+use xiangqix_engine::search::params::ParamGroup;
 use xiangqix_engine::search::{SearchConfig, SearchEngine};
 use xiangqix_engine::tuning::{run_datagen, run_texel_tune};
 use xiangqix_engine::{run_bench_with_eval, uci, Position, ENGINE_DISPLAY_NAME};
@@ -55,7 +56,7 @@ fn print_help() {
     println!("  xiangqix-engine perft [depth]");
     println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
-    println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
+    println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
     println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--evalfile <net.xqnn>] [--out <file>]");
     println!("  xiangqix-engine tune --data <file> [--epochs N]");
     println!("  xiangqix-engine tune-nnue --data <file> [--epochs N] [--out <net.xqnn>]");
@@ -211,6 +212,14 @@ fn main() -> ExitCode {
             let seed = parse_flag(&args, "--seed")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(42);
+            let group_str = parse_flag(&args, "--group").unwrap_or_else(|| "all".to_string());
+            let group = match ParamGroup::parse(&group_str) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             if let Err(e) = run_spsa(SpsaConfig {
                 evalfile: evalfile.as_deref(),
                 iters,
@@ -218,6 +227,7 @@ fn main() -> ExitCode {
                 movetime_ms,
                 concurrency,
                 seed,
+                group,
             }) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;

@@ -573,4 +573,51 @@ mod tests {
             xiangqix_engine_destroy(handle);
         }
     }
+
+    #[test]
+    fn ffi_concurrent_multi_handle_search_and_eval_safety() {
+        let fens = [
+            "startpos",
+            "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C2C4/9/RNBAKABNR b - - 1 1",
+            "r1bakab1r/9/1cn2nc2/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKABR1 w - - 2 3",
+            "3ak4/4a4/9/4R4/9/9/9/9/4p4/3K5 w - - 0 1",
+        ];
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(fens.len());
+            for &fen in &fens {
+                handles.push(scope.spawn(move || unsafe {
+                    let handle = xiangqix_engine_create(16, 2);
+                    assert!(!handle.is_null());
+
+                    let pos_cstr = CString::new(fen).unwrap();
+                    assert_eq!(
+                        xiangqix_engine_set_position(handle, pos_cstr.as_ptr()),
+                        XQ_OK
+                    );
+
+                    let _eval = xiangqix_engine_eval(handle);
+
+                    let mut buf = [0 as c_char; 16];
+                    let mut score_cp = 0i32;
+                    let rc = xiangqix_engine_search(
+                        handle,
+                        3,
+                        0,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut score_cp,
+                    );
+                    assert_eq!(rc, XQ_OK);
+                    let bm = CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
+                    assert_eq!(bm.len(), 4, "invalid FFI bestmove '{bm}' for {fen}");
+
+                    xiangqix_engine_destroy(handle);
+                }));
+            }
+            for h in handles {
+                h.join().expect("FFI worker thread panicked");
+            }
+        });
+    }
 }

@@ -1,6 +1,6 @@
 //! Search time and node budget manager.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ pub struct TimeManager {
     max_depth: u32,
     node_limit: Option<u64>,
     ponder_flag: Option<Arc<AtomicBool>>,
+    ponder_offset_ms: AtomicU64,
 }
 
 impl TimeManager {
@@ -80,6 +81,7 @@ impl TimeManager {
             max_depth,
             node_limit: limits.nodes,
             ponder_flag,
+            ponder_offset_ms: AtomicU64::new(if limits.ponder { u64::MAX } else { 0 }),
         }
     }
 
@@ -88,6 +90,32 @@ impl TimeManager {
         self.ponder_flag
             .as_ref()
             .is_some_and(|p| p.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn budget_elapsed_ms(&self) -> u64 {
+        if self.is_pondering() {
+            return 0;
+        }
+        let off = self.ponder_offset_ms.load(Ordering::Relaxed);
+        if off == 0 {
+            return self.elapsed_ms();
+        }
+        let latched = if off == u64::MAX {
+            let now = self.elapsed_ms();
+            match self.ponder_offset_ms.compare_exchange(
+                u64::MAX,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => now,
+                Err(existing) => existing,
+            }
+        } else {
+            off
+        };
+        self.elapsed_ms().saturating_sub(latched)
     }
 
     #[inline]
@@ -123,7 +151,7 @@ impl TimeManager {
             }
             if (local_nodes & 1023) == 0 && !self.is_pondering() {
                 if let Some(hard) = self.hard_ms {
-                    if self.elapsed_ms() >= hard {
+                    if self.budget_elapsed_ms() >= hard {
                         return true;
                     }
                 }
@@ -138,7 +166,7 @@ impl TimeManager {
         }
         if (local_nodes & 1023) == 0 && !self.is_pondering() {
             if let Some(hard) = self.hard_ms {
-                if self.elapsed_ms() >= hard {
+                if self.budget_elapsed_ms() >= hard {
                     return true;
                 }
             }
@@ -169,15 +197,42 @@ impl TimeManager {
             if let Some(soft) = self.soft_ms {
                 let eff_soft = match self.hard_ms {
                     Some(hard) if soft < hard => {
-                        ((soft * scale_pct.clamp(50, 180)) / 100).min(hard)
+                        ((soft * scale_pct.clamp(40, 220)) / 100).min(hard)
                     }
                     _ => soft,
                 };
-                if self.elapsed_ms() >= eff_soft {
+                if self.budget_elapsed_ms() >= eff_soft {
                     return true;
                 }
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ponderhit_starts_time_budget_after_ponder_ends() {
+        let stop = AtomicBool::new(false);
+        let ponder_flag = Arc::new(AtomicBool::new(true));
+        let limits = SearchLimits {
+            ponder: true,
+            movetime_ms: Some(40),
+            ..SearchLimits::default()
+        };
+        let tm = TimeManager::new(&limits, Color::Red, 64, Some(Arc::clone(&ponder_flag)));
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!tm.should_stop_hard(0, 0, &stop));
+
+        // Simulate `ponderhit`: clock budget starts from this moment.
+        ponder_flag.store(false, Ordering::Relaxed);
+        assert!(!tm.should_stop_hard(0, 0, &stop));
+
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(tm.should_stop_hard(0, 0, &stop));
     }
 }

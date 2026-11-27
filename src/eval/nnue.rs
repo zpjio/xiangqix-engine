@@ -798,12 +798,13 @@ unsafe fn forward_l2_screlu_avx2_n<const N: usize>(
     qa: i32,
     qb: i32,
     eval_scale: i32,
+    fits_i32: bool,
 ) -> i32 {
     use std::arch::x86_64::{
-        __m128i, __m256i, _mm256_add_epi64, _mm256_castsi256_si128, _mm256_cvtepi16_epi32,
-        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epi16, _mm256_min_epi16,
-        _mm256_mul_epi32, _mm256_mullo_epi32, _mm256_set1_epi16, _mm256_setzero_si256,
-        _mm256_srli_epi64, _mm256_storeu_si256,
+        __m128i, __m256i, _mm256_add_epi32, _mm256_add_epi64, _mm256_castsi256_si128,
+        _mm256_cvtepi16_epi32, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_max_epi16,
+        _mm256_min_epi16, _mm256_mul_epi32, _mm256_mullo_epi32, _mm256_set1_epi16,
+        _mm256_setzero_si256, _mm256_srli_epi64, _mm256_storeu_si256,
     };
 
     #[inline(always)]
@@ -816,48 +817,112 @@ unsafe fn forward_l2_screlu_avx2_n<const N: usize>(
         _mm256_add_epi64(_mm256_add_epi64(acc64, even), odd)
     }
 
-    let zero = _mm256_setzero_si256();
-    let qa_v = _mm256_set1_epi16(qa as i16);
-    let mut acc64 = _mm256_setzero_si256();
-
-    let mut i = 0;
-    while i < N {
-        let u = _mm256_min_epi16(
-            _mm256_max_epi16(
-                _mm256_loadu_si256(us_acc.as_ptr().add(i).cast::<__m256i>()),
-                zero,
-            ),
-            qa_v,
-        );
-        let wu = _mm256_loadu_si256(l2_us.as_ptr().add(i).cast::<__m256i>());
-        acc64 = accum_half(acc64, _mm256_castsi256_si128(u), _mm256_castsi256_si128(wu));
-        acc64 = accum_half(
-            acc64,
-            _mm256_extracti128_si256::<1>(u),
-            _mm256_extracti128_si256::<1>(wu),
-        );
-
-        let t = _mm256_min_epi16(
-            _mm256_max_epi16(
-                _mm256_loadu_si256(them_acc.as_ptr().add(i).cast::<__m256i>()),
-                zero,
-            ),
-            qa_v,
-        );
-        let wt = _mm256_loadu_si256(l2_them.as_ptr().add(i).cast::<__m256i>());
-        acc64 = accum_half(acc64, _mm256_castsi256_si128(t), _mm256_castsi256_si128(wt));
-        acc64 = accum_half(
-            acc64,
-            _mm256_extracti128_si256::<1>(t),
-            _mm256_extracti128_si256::<1>(wt),
-        );
-
-        i += 16;
+    #[inline(always)]
+    unsafe fn accum_half_i32(acc32: __m256i, a8: __m128i, w8: __m128i) -> __m256i {
+        let a32 = _mm256_cvtepi16_epi32(a8);
+        let w32 = _mm256_cvtepi16_epi32(w8);
+        let sq = _mm256_mullo_epi32(a32, a32);
+        _mm256_add_epi32(acc32, _mm256_mullo_epi32(sq, w32))
     }
 
-    let mut lanes = [0i64; 4];
-    _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc64);
-    let sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    let zero = _mm256_setzero_si256();
+    let qa_v = _mm256_set1_epi16(qa as i16);
+    let sum = if fits_i32 {
+        // Each of the 8 `i32` lanes corresponds 1-to-1 with `i & 7` in `compute_l2_fits_i32`,
+        // guaranteeing partial sums never overflow signed `i32::MAX`.
+        let mut acc_us = _mm256_setzero_si256();
+        let mut acc_them = _mm256_setzero_si256();
+        let mut i = 0;
+        while i < N {
+            let u = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(us_acc.as_ptr().add(i).cast::<__m256i>()),
+                    zero,
+                ),
+                qa_v,
+            );
+            let wu = _mm256_loadu_si256(l2_us.as_ptr().add(i).cast::<__m256i>());
+            acc_us = accum_half_i32(
+                acc_us,
+                _mm256_castsi256_si128(u),
+                _mm256_castsi256_si128(wu),
+            );
+            acc_us = accum_half_i32(
+                acc_us,
+                _mm256_extracti128_si256::<1>(u),
+                _mm256_extracti128_si256::<1>(wu),
+            );
+
+            let t = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(them_acc.as_ptr().add(i).cast::<__m256i>()),
+                    zero,
+                ),
+                qa_v,
+            );
+            let wt = _mm256_loadu_si256(l2_them.as_ptr().add(i).cast::<__m256i>());
+            acc_them = accum_half_i32(
+                acc_them,
+                _mm256_castsi256_si128(t),
+                _mm256_castsi256_si128(wt),
+            );
+            acc_them = accum_half_i32(
+                acc_them,
+                _mm256_extracti128_si256::<1>(t),
+                _mm256_extracti128_si256::<1>(wt),
+            );
+            i += 16;
+        }
+        let mut us_lanes = [0i32; 8];
+        let mut them_lanes = [0i32; 8];
+        _mm256_storeu_si256(us_lanes.as_mut_ptr().cast::<__m256i>(), acc_us);
+        _mm256_storeu_si256(them_lanes.as_mut_ptr().cast::<__m256i>(), acc_them);
+        us_lanes
+            .iter()
+            .zip(them_lanes.iter())
+            .map(|(&u, &t)| (u as i64) + (t as i64))
+            .sum()
+    } else {
+        let mut acc64 = _mm256_setzero_si256();
+        let mut i = 0;
+        while i < N {
+            let u = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(us_acc.as_ptr().add(i).cast::<__m256i>()),
+                    zero,
+                ),
+                qa_v,
+            );
+            let wu = _mm256_loadu_si256(l2_us.as_ptr().add(i).cast::<__m256i>());
+            acc64 = accum_half(acc64, _mm256_castsi256_si128(u), _mm256_castsi256_si128(wu));
+            acc64 = accum_half(
+                acc64,
+                _mm256_extracti128_si256::<1>(u),
+                _mm256_extracti128_si256::<1>(wu),
+            );
+
+            let t = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(them_acc.as_ptr().add(i).cast::<__m256i>()),
+                    zero,
+                ),
+                qa_v,
+            );
+            let wt = _mm256_loadu_si256(l2_them.as_ptr().add(i).cast::<__m256i>());
+            acc64 = accum_half(acc64, _mm256_castsi256_si128(t), _mm256_castsi256_si128(wt));
+            acc64 = accum_half(
+                acc64,
+                _mm256_extracti128_si256::<1>(t),
+                _mm256_extracti128_si256::<1>(wt),
+            );
+
+            i += 16;
+        }
+        let mut lanes = [0i64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc64);
+        lanes[0] + lanes[1] + lanes[2] + lanes[3]
+    };
+
     let qa64 = qa as i64;
     let qb64 = qb as i64;
     let total = sum / qa64 + (l2_bias as i64);
@@ -1019,7 +1084,7 @@ pub fn forward_l2_screlu_scalar_n<const N: usize>(
     ((total * (eval_scale as i64)) / (qa64 * qb64)) as i32
 }
 
-/// Overflow-safe SCReLU forward pass (`aarch64` fast `i32` / safe `i64` NEON, `x86_64` AVX2, or scalar).
+/// Overflow-safe SCReLU forward pass (`aarch64` NEON & `x86_64` AVX2 overflow-proven `i32` fast paths with automatic `i64` / scalar fallback).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn forward_l2_screlu_n<const N: usize>(
@@ -1156,11 +1221,10 @@ pub fn forward_l2_screlu_n<const N: usize>(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let _ = fits_i32;
         if std::arch::is_x86_feature_detected!("avx2") {
             return unsafe {
                 forward_l2_screlu_avx2_n::<N>(
-                    us_acc, them_acc, l2_us, l2_them, l2_bias, qa, qb, eval_scale,
+                    us_acc, them_acc, l2_us, l2_them, l2_bias, qa, qb, eval_scale, fits_i32,
                 )
             };
         }
@@ -1738,5 +1802,66 @@ mod tests {
         assert_eq!(loaded, w);
 
         verify_incremental_and_finny_for_weights(&loaded);
+    }
+
+    #[test]
+    fn nnue_screlu_i32_and_i64_paths_match_scalar_all_widths() {
+        for l1 in SUPPORTED_L1_SIZES {
+            let mut w = NnueWeights::new_deterministic_test_with_l1(l1);
+            assert!(
+                w.l2_fits_i32,
+                "deterministic test net L1={l1} expected to fit i32"
+            );
+            w.l2_us[0].fill(i16::MAX);
+            assert!(
+                !compute_l2_fits_i32(l1, w.qa, &w.l2_us, &w.l2_them),
+                "saturated L1={l1} bucket must trigger i64 fallback"
+            );
+        }
+
+        fn verify_width<const N: usize>(w: &NnueWeights, acc: &NnueAccumulator) {
+            let exp = forward_l2_screlu_scalar_n::<N>(
+                &acc.v[0],
+                &acc.v[1],
+                &w.l2_us[7],
+                &w.l2_them[7],
+                w.l2_bias[7],
+                w.qa,
+                w.qb,
+                w.eval_scale,
+            );
+            for fits_i32 in [true, false] {
+                assert_eq!(
+                    forward_l2_screlu_n::<N>(
+                        &acc.v[0],
+                        &acc.v[1],
+                        &w.l2_us[7],
+                        &w.l2_them[7],
+                        w.l2_bias[7],
+                        w.qa,
+                        w.qb,
+                        w.eval_scale,
+                        fits_i32,
+                    ),
+                    exp
+                );
+            }
+        }
+
+        let pos = Position::startpos();
+        let w256 = NnueWeights::new_deterministic_test_with_l1(256);
+        let mut acc256 = NnueAccumulator::zeroed();
+        acc256.refresh(&pos, &w256);
+        verify_width::<256>(&w256, &acc256);
+
+        let w384 = NnueWeights::new_deterministic_test_with_l1(384);
+        let mut acc384 = NnueAccumulator::zeroed();
+        acc384.refresh(&pos, &w384);
+        verify_width::<384>(&w384, &acc384);
+
+        let w512 = NnueWeights::new_deterministic_test_with_l1(512);
+        let mut acc512 = NnueAccumulator::zeroed();
+        acc512.refresh(&pos, &w512);
+        verify_width::<512>(&w512, &acc512);
     }
 }

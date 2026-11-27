@@ -1,11 +1,14 @@
 //! Move ordering heuristics: TT move, exact SEE + Capture History + MVV-LVA, Killers, Countermove, History.
 
 use crate::bitboard::Bitboard;
-use crate::movegen::{generate_pseudo_legal, generate_pseudo_legal_quiets, MoveList, MAX_MOVES};
+use crate::movegen::{
+    generate_pseudo_legal, generate_pseudo_legal_evasions, generate_pseudo_legal_quiets, MoveList,
+    MAX_MOVES,
+};
 use crate::position::Position;
 use crate::search::see::{piece_see_value, see_ge};
 use crate::types::{
-    Move, Square, MATE_THRESHOLD, MAX_PLY, NUM_PIECES, NUM_PIECE_KINDS, NUM_SQUARES,
+    Move, Piece, Square, MATE_THRESHOLD, MAX_PLY, NUM_PIECES, NUM_PIECE_KINDS, NUM_SQUARES,
 };
 
 pub const MAX_HISTORY: i32 = 32_768;
@@ -272,6 +275,27 @@ impl SearchHeuristics {
     }
 }
 
+#[inline]
+fn score_ordered_capture(
+    pos: &Position,
+    heuristics: &SearchHeuristics,
+    mv: Move,
+    victim: Piece,
+) -> (bool, i32) {
+    let attacker = pos.piece_at(mv.from_sq()).expect("attacker exists");
+    let v_val = piece_see_value(victim.kind());
+    let a_val = piece_see_value(attacker.kind());
+    let mvv_lva = v_val * 16 - a_val;
+    let ch = heuristics.cap_history[attacker.index()][mv.to_sq().index()][victim.kind().index()];
+    let good_capture = v_val >= a_val || see_ge(pos, mv, 0);
+    let score = if good_capture {
+        1_000_000 + mvv_lva + ch / 4
+    } else {
+        -1_000_000 + mvv_lva + ch / 4
+    };
+    (good_capture, score)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn score_moves(
     pos: &Position,
@@ -305,18 +329,7 @@ pub fn score_moves(
             continue;
         }
         if let Some(victim) = pos.piece_at(mv.to_sq()) {
-            let attacker = pos.piece_at(mv.from_sq()).expect("attacker exists");
-            let v_val = piece_see_value(victim.kind());
-            let a_val = piece_see_value(attacker.kind());
-            let mvv_lva = v_val * 16 - a_val;
-            let ch =
-                heuristics.cap_history[attacker.index()][mv.to_sq().index()][victim.kind().index()];
-            let good_capture = v_val >= a_val || see_ge(pos, mv, 0);
-            scores[i] = if good_capture {
-                1_000_000 + mvv_lva + ch / 4
-            } else {
-                -1_000_000 + mvv_lva + ch / 4
-            };
+            scores[i] = score_ordered_capture(pos, heuristics, mv, victim).1;
         } else if mv == k1 {
             scores[i] = 900_000;
         } else if mv == k2 {
@@ -381,6 +394,8 @@ pub fn pick_next(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], start: usiz
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickStage {
     TtMove,
+    GenEvasions,
+    Evasions,
     GenCaptures,
     GoodCaptures,
     Killer1,
@@ -395,6 +410,7 @@ enum PickStage {
 /// Staged incremental move picker avoiding full quiet generation/scoring on early cutoffs.
 pub struct MovePicker {
     stage: PickStage,
+    in_check: bool,
     tt_move: Move,
     excluded: Move,
     killer1: Move,
@@ -422,6 +438,7 @@ impl MovePicker {
         prev1: Option<(usize, usize)>,
         prev2: Option<(usize, usize)>,
         prev4: Option<(usize, usize)>,
+        in_check: bool,
     ) -> Self {
         let (killer1, killer2) = if ply < MAX_PLY {
             (heuristics.killers[ply][0], heuristics.killers[ply][1])
@@ -433,6 +450,7 @@ impl MovePicker {
             .unwrap_or(Move::NONE);
         Self {
             stage: PickStage::TtMove,
+            in_check,
             tt_move,
             excluded,
             killer1,
@@ -467,13 +485,58 @@ impl MovePicker {
         loop {
             match self.stage {
                 PickStage::TtMove => {
-                    self.stage = PickStage::GenCaptures;
+                    self.stage = if self.in_check {
+                        PickStage::GenEvasions
+                    } else {
+                        PickStage::GenCaptures
+                    };
                     if !self.tt_move.is_none()
                         && self.tt_move != self.excluded
                         && pos.is_pseudo_legal(self.tt_move)
                     {
                         return Some((self.tt_move, 2_000_000));
                     }
+                }
+                PickStage::GenEvasions => {
+                    generate_pseudo_legal_evasions(pos, &mut self.moves);
+                    let mut e_len = 0usize;
+                    for i in 0..self.moves.len {
+                        let mv = self.moves.moves[i];
+                        if mv == self.tt_move || mv == self.excluded {
+                            continue;
+                        }
+                        let score = if let Some(victim) = pos.piece_at(mv.to_sq()) {
+                            score_ordered_capture(pos, heuristics, mv, victim).1
+                        } else if mv == self.killer1 {
+                            900_000
+                        } else if mv == self.killer2 {
+                            800_000
+                        } else if mv == self.countermove {
+                            700_000
+                        } else {
+                            let mover = pos.piece_at(mv.from_sq()).expect("mover exists");
+                            let m_idx = mover.index();
+                            let to_idx = mv.to_sq().index();
+                            2 * (heuristics.history[m_idx][to_idx][0][0] as i32)
+                                + heuristics.cont_hist_get(self.prev1, m_idx, to_idx)
+                                + heuristics.cont_hist_get(self.prev2, m_idx, to_idx)
+                        };
+                        self.moves.moves[e_len] = mv;
+                        self.scores[e_len] = score;
+                        e_len += 1;
+                    }
+                    self.moves.len = e_len;
+                    self.idx = 0;
+                    self.stage = PickStage::Evasions;
+                }
+                PickStage::Evasions => {
+                    if self.idx < self.moves.len {
+                        pick_next(&mut self.moves, &mut self.scores, self.idx);
+                        let i = self.idx;
+                        self.idx += 1;
+                        return Some((self.moves.moves[i], self.scores[i]));
+                    }
+                    self.stage = PickStage::Done;
                 }
                 PickStage::GenCaptures => {
                     generate_pseudo_legal(pos, &mut self.moves, true);
@@ -487,22 +550,17 @@ impl MovePicker {
                         let Some(victim) = pos.piece_at(mv.to_sq()) else {
                             continue;
                         };
-                        let attacker = pos.piece_at(mv.from_sq()).expect("attacker exists");
-                        let v_val = piece_see_value(victim.kind());
-                        let a_val = piece_see_value(attacker.kind());
-                        let mvv_lva = v_val * 16 - a_val;
-                        let ch = heuristics.cap_history[attacker.index()][mv.to_sq().index()]
-                            [victim.kind().index()];
-                        let good_capture = v_val >= a_val || see_ge(pos, mv, 0);
+                        let (good_capture, score) =
+                            score_ordered_capture(pos, heuristics, mv, victim);
                         if good_capture {
                             self.moves.moves[good_len] = mv;
-                            self.scores[good_len] = 1_000_000 + mvv_lva + ch / 4;
+                            self.scores[good_len] = score;
                             good_len += 1;
                         } else {
                             let bi = self.bad_caps.len;
                             if bi < MAX_MOVES {
                                 self.bad_caps.moves[bi] = mv;
-                                self.bad_scores[bi] = -1_000_000 + mvv_lva + ch / 4;
+                                self.bad_scores[bi] = score;
                                 self.bad_caps.len = bi + 1;
                             }
                         }
@@ -653,8 +711,16 @@ mod tests {
             heuristics.killers[2][1] = tt_mv;
             heuristics.countermoves[0][0] = bogus_mv;
 
-            let mut picker =
-                MovePicker::new(tt_mv, excluded, &heuristics, 2, Some((0, 0)), None, None);
+            let mut picker = MovePicker::new(
+                tt_mv,
+                excluded,
+                &heuristics,
+                2,
+                Some((0, 0)),
+                None,
+                None,
+                false,
+            );
             let mut picked = Vec::new();
             while let Some((mv, sc)) = picker.next(&pos, &heuristics) {
                 picked.push((mv.0, sc));
@@ -674,6 +740,55 @@ mod tests {
             if !quiet_mv.is_none() {
                 assert!(picked.contains(&(quiet_mv.0, 900_000)));
             }
+        }
+    }
+
+    #[test]
+    fn movepicker_in_check_yields_exact_legal_evasions_without_duplicates() {
+        let check_fens = [
+            "3ak4/4a4/9/9/9/9/4r4/3A5/9/4K4 w - - 0 1",
+            "4k4/9/9/9/9/4c4/9/9/4N4/r3K4 w - - 0 1",
+            "4k4/9/9/4c4/9/4N4/9/9/3R5/4K4 w - - 0 1",
+        ];
+        for fen in check_fens {
+            let mut pos = Position::from_fen(fen).unwrap();
+            assert!(pos.is_in_check(pos.side));
+            let mut legal = MoveList::new();
+            crate::movegen::generate_legal(&mut pos, &mut legal);
+            assert!(legal.len >= 1);
+
+            let tt_mv = legal.as_slice()[0];
+            let excluded = legal.as_slice().get(1).copied().unwrap_or(Move::NONE);
+            let heuristics = SearchHeuristics::new();
+            let mut picker =
+                MovePicker::new(tt_mv, excluded, &heuristics, 1, None, None, None, true);
+            let mut picked = Vec::new();
+            while let Some((mv, sc)) = picker.next(&pos, &heuristics) {
+                picked.push((mv, sc));
+            }
+            let picked_ids: HashSet<u16> = picked.iter().map(|&(m, _)| m.0).collect();
+            assert_eq!(picked.len(), picked_ids.len(), "duplicate evasion picked");
+            assert_eq!(picked[0], (tt_mv, 2_000_000));
+            assert!(!picked_ids.contains(&excluded.0));
+
+            let mut picker_legal = HashSet::new();
+            for &(mv, _) in &picked {
+                if let Some(undo) = pos.try_make_move(mv) {
+                    pos.unmake_move(mv, undo);
+                    picker_legal.insert(mv.0);
+                }
+            }
+            let expected_legal: HashSet<u16> = legal
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|&m| m != excluded)
+                .map(|m| m.0)
+                .collect();
+            assert_eq!(
+                picker_legal, expected_legal,
+                "missing legal evasion in {fen}"
+            );
         }
     }
 }

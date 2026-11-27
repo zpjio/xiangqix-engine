@@ -5,7 +5,7 @@
 当前架构（`.xqnn` v1，支持多宽度 `L1 ∈ {256, 384, 512}`）：
 
 - 6 王桶 HalfKA（按己方王位置分桶 + 水平镜像），`7560` 特征 = `6 × 14 × 90`
-- `7560 → L1×2 → 8`（默认 `L1=256`，v3.0 推荐 **`L1=384`**，支持 `512`；按棋盘总子力分 8 个输出桶），SCReLU 激活；搜索内使用 Lazy Accumulator 延迟增量推进 + `FinnyTable` 王桶增量缓存 + **溢出严格证明的 `i32` `aarch64` NEON SCReLU 内核**（加载时按 output bucket 与 lane 验证不溢出后启用 `vmlaq_s32` 快路径，否则自动回退至 `i64` NEON / `x86_64` AVX2 / scalar）
+- `7560 → L1×2 → 8`（默认 `L1=256`，v3.0/v3.1 推荐 **`L1=384`**，支持 `512`；按棋盘总子力分 8 个输出桶），SCReLU 激活；搜索内使用 Lazy Accumulator 延迟增量推进 + `FinnyTable` 王桶增量缓存 + **溢出严格证明的 `i32` `aarch64` NEON & `x86_64` AVX2 SCReLU 内核**（加载时按 output bucket 与 lane 验证不溢出后启用 32-bit 累加快路径，否则自动回退至 `i64` SIMD / scalar）
 - 量化：`QA = 255`、`QB = 64`、`EVAL_SCALE = 400`；文件含 8 字节 FNV-1a 校验
 - 支持三种 `.xqnn` v1 固定长度（`src/eval/nnue.rs` 与 `scripts/train_nnue_gpu.py` 同步）：`L1=256` 为 **`3,879,500` 字节**、`L1=384`（v3.0 推荐）为 **`5,819,212` 字节**、`L1=512` 为 **`7,758,924` 字节**
 
@@ -18,7 +18,7 @@
 | 内置自对弈采数 | `xiangqix-engine datagen` | `src/tuning.rs`，支持 `--evalfile` 引导迭代强化与 `--seed` 多轮去重采数，直接写出 3 列 EPD |
 | NNUE 训练（CPU） | `xiangqix-engine tune-nnue` | `src/eval/nnue.rs`，随机初始化 + AdamW，适合小规模冒烟 |
 | NNUE 训练（GPU） | `scripts/train_nnue_gpu.py` | PyTorch（CUDA / MPS / CPU），支持 `.npz` 缓存、`--l1-size {256,384,512}`、`--ft-wd`、`--factorizer`、`--swa-epochs` 及一键量化校验 |
-| 搜索超参 SPSA 调优 | `xiangqix-engine spsa` | `src/matchplay.rs` / `src/search/params.rs`，进程内成对开局快速调参（20 个搜索剪枝/LMR 超参） |
+| 搜索超参 SPSA 调优 | `xiangqix-engine spsa` | `src/matchplay.rs` / `src/search/params.rs`，支持 `--group all\|lmr\|pruning\|node_prune\|tactical` 分组低方差进程内成对调参 |
 | HCE 调参（可选） | `xiangqix-engine tune` | Texel 参数拟合 |
 | Elo 验收 | `xiangqix-engine sprt` | `src/matchplay.rs`，支持 `--movetime` / `--nodes` / `--tc BASE+INC` 及 `--evalfile1/--evalfile2` 独立指定双方权重或 `none` |
 
@@ -130,6 +130,7 @@ quit
 | 正式起步（v1 门槛） | ~4.5M–5M+ | 5000+ nodes | `.xqnn` v1 含 8 个输出桶，需 ~5M 级样本让低子力桶收敛 |
 | v2.0 扩量（8 分片） | ~29.6M 原始 / ~54.4M 训练 | 5k–15k nodes + 3 轮 DAgger | 实测在 `v1.1` 基础上纯网再提升 **`+27.2 ± 13.8 Elo`**（100% LOS） |
 | v3.0 扩量（10 分片，`L1=384`） | **36.91M 原始 / 67.83M 训练** | 5k–15k nodes + 4 轮 DAgger | `L1=256` 净增 **`+12.2 ± 13.8 Elo`**；配合 `--ft-wd 5e-4` 加宽至 `L1=384` 再增 **`+10.4 ± 13.0 Elo`** |
+| **v3.1 扩量（14 分片，`L1=384`）** | **56.32M 原始 / 103.16M 训练** | 5k–15k nodes + 6 轮 DAgger | `swa_val_mse` 从 `0.005659` 降至 **`0.005051`**，`b0`/`b1` 残局桶验证 MSE 降 24–41%，纯网再赢 **`+33.1 ± 13.4 Elo`**（1T）/ **`+29.6 ± 28.8 Elo`**（4T） |
 
 ---
 
@@ -274,8 +275,22 @@ v3.0 在 `29.60M` 与 `36.91M`（含 `67.83M` 水平镜像增强样本）上对�
    - 再启用 `compute_l2_fits_i32` + `i32` NEON SCReLU（`v2` `bench 11 1` 从 `1.96M` 提速至 `2.03M nps`）并以 `--ft-wd 5e-4` 训练 `L1=384`（`xiangqix_v3.xqnn`，`5,819,212 B`，`swa_val_mse=0.005659`，`max_|acc|=3881/32767`）：`bench 11 1` 为 **`254,456 nodes / 2.02M nps`**（1T **零 NPS 惩罚**），`bench 11 4` 达 **`402,802 nodes / 66ms / 6.10M nps`**，相对 `v3_l256_37m` 再赢 **`+10.4 ± 13.0 Elo`**（`338-308-354 [0.515]`，`LOS 94.2%`），直接对比 `xiangqix_v2.xqnn` 净增 **`+12.5 ± 14.1 Elo`**（`355-319-326 [0.518]`，`LOS 96.0%`，`LLR = +0.98`）。
    - 端到端对比冻结 `v2.0-base + xiangqix_v2.xqnn`：`1T mt80` **`+44.0 ± 13.3 Elo`**（`1,000g`，`LOS 100.0%`）、`4T mt80` **`+43.7 ± 29.6 Elo`**（`200g`，`LOS 99.8%`）、`1T --tc 4000+40` **`+63.2 ± 21.3 Elo`**（`400g`，`LOS 100.0%`）。
 
+### v3.1（M6）阶段 56.32M 扩量与 `L1=512` 实证结论
+
+v3.1 在原有 `36.91M` 基础上新增第 5/6 轮 DAgger 重标片（`5k`/`8k` → `15k` nodes，合计 `+9.40M`）与 2 个 `15k`-node 高深度对局片（`+10.01M`），总库达 **`56,320,592` 原始样本 / `103,157,818` 训练样本 / `2,816,000` 验证样本**（`b0` 训练量 `33,770 → 69,050`，`b1` 训练量 `1.65M → 2.80M`）：
+
+1. **`xiangqix_v3_1.xqnn`（`L1=384`，`5,819,212 B`，`--ft-wd 5e-4`，28 epochs，`sha256: 21f873ce17330c61ea245bae7324082b505a02fb6fefaa51beee894b286064e6`）**：
+   - `swa_val_mse = 0.005051`（较 v3.0 `0.005659` 显著下降；`b0: 0.00537→0.00317`，`b1: 0.00703→0.00536`，`b5: 0.00870→0.00799`），`max_|acc|=3788/32767`，量化一致性 `70==70` / `1375==1375`。
+   - **纯网 SPRT（同 `v3_1-search` 引擎对 `xiangqix_v3.xqnn`）**：`1T 1,000g mt80` **`+33.1 ± 13.4 Elo`**（`361-266-373 [0.547]`，`LOS 100.0%`，`LLR = +10.00`），`4T 200g mt80` **`+29.6 ± 28.8 Elo`**（`64-47-89 [0.542]`，`LOS 97.9%`）。
+2. **正则化 `L1=512`（`56.32M` + `--ft-wd 8e-4`，26 epochs）严谨门控**：
+   - 借助 56M 数据量与 `--ft-wd 8e-4` 特征衰减，`xiangqix_v3_1_l512_55m.xqnn`（`7,758,924 B`）将 `swa_val_mse` 进一步压低至 **`0.004936`**，量化一致性 `78==78` / `1655==1655`，彻底消除了 `30M` 阶段的 `-11.8 Elo` 过拟合回退。
+   - 然而 `1,000g 1T mt80` 同库正面对决 `l384_55m` 为 **`-0.7 ± 13.1 Elo`**（`301-303-396 [0.499]`，`LOS 45.9%`，`LLR = -4.75`），且 1T `bench 11 1` 吞吐低 `6.7%`（`1.85M` vs `1.98M nps`）；故 **`L1=384` 在 `56M` 量级仍是精度—速度最优选择并晋升为正式 `xiangqix_v3_1.xqnn`**。
+3. **v3.1 完整版本端到端验收（`v3_1 + xiangqix_v3_1.xqnn`）**：
+   - vs 冻结 `v3_0 + xiangqix_v3.xqnn`：**`+48.3 ± 14.7 Elo`**（`1T 1,000g mt80`，`396-258-346 [0.569]`，`LOS 100.0%`）、**`+47.2 ± 29.9 Elo`**（`4T 200g mt80`，`72-45-83 [0.568]`，`LOS 99.9%`）、**`+66.8 ± 16.8 Elo`**（`1T 600g --tc 4000+40`，`240-126-234 [0.595]`，`LOS 100.0%`）。
+   - vs 内置 HCE：**`+516.1 ± 75.8 Elo`**（`1T 400g mt80`，`376-15-9 [0.951]`）与 **`+619.4 ± 173.3 Elo`**（`4T 200g mt80`，`193-4-3 [0.973]`）。
+
 后续升级指引：
-1. 建议针对 `b0/b1` 低子力残局桶定向补采并将全量 `15k`-node 数据扩至 `50M+` 原始样本量级后，再以 `--ft-wd >= 5e-4` 重新解锁并门控 `L1=512`（`.xqnn` v1 已原生支持 `7,758,924 B` 格式与 `i32` NEON 快路径）。
+1. 若继续冲击更高棋力，建议将高质量对局扩至 `70M+` 并探索 `.xqnn` v2（Pairwise SCReLU / 轻量深层头），且必须坚持以**实盘 NPS 后的 1,000 局 SPRT ≥ +15 Elo** 作为唯一架构升级门槛。
 2. 若扩展新的维度（例如突破 `512` 约束），需同步更新 `src/eval/nnue.rs`（`SUPPORTED_L1_SIZES`/`MAX_L1_SIZE`/`NUM_BUCKETS`/`NUM_OUTPUT_BUCKETS`）、`scripts/train_nnue_gpu.py`（`SUPPORTED_L1_SIZES` 与 `xqnn_v1_file_len`）及本文 §0.3 体积表。
 3. 改维度后须重新编译引擎并从头重训权重（长度或头校验不匹配会拒绝加载旧网）。
 
@@ -292,11 +307,10 @@ v3.0 在 `29.60M` 与 `36.91M`（含 `67.83M` 水平镜像增强样本）上对�
 ## 8. 工作流清单
 
 ```text
-[x] cargo build --release && ./scripts/check.sh 通过（50/50 tests, clippy clean）
-[x] xiangqix-engine datagen 生成或收集 3 列 EPD（v3.0 36.91M 原始 / 67.83M 训练多深度分片 + 4 轮自对弈 DAgger）
-[x] GPU 正式训练 → training/nets/xiangqix_v3.xqnn（--l1-size 384 --epochs 30 --ft-wd 5e-4 --lambda 0.92 --loss-power 2.5 --augment-hflip --factorizer --swa-epochs 5 --gpu-resident --verify-bin）
-[x] eval 抽检 mode=nnue 且 Python↔Rust 量化零误差（71==71 / 832==832，max_|acc|=3881/32767）
-[x] sprt --evalfile1/2 验证相对 HCE（+530.7 Elo 1T/4T）、v2.0 净网（+12.5 Elo）与端到端冻结 v2.0-base（+44.0 1T / +43.7 4T / +63.2 TC）均有显著正增益
-[x] 记录引擎版本、网文件名、bench/sprt 参数与 Elo 结论（不将 training/ 提交入库）
-[ ] 补充低子力残局桶并扩量至 50M+ 数据平台后再重估 --l1-size 512
+[x] cargo build --release && ./scripts/check.sh 通过（57/57 tests, clippy clean）
+[x] xiangqix-engine datagen 生成或收集 3 列 EPD（v3.1 14 分片 56.32M 原始 / 103.16M 训练 + 6 轮自对弈 DAgger）
+[x] GPU 正式训练 → training/nets/xiangqix_v3_1.xqnn（--l1-size 384 --epochs 28 --ft-wd 5e-4 --lambda 0.92 --loss-power 2.5 --augment-hflip --factorizer --swa-epochs 5 --gpu-resident --verify-bin）
+[x] eval 抽检 mode=nnue 且 Python↔Rust 量化零误差（70==70 / 1375==1375，max_|acc|=3788/32767）
+[x] sprt 验证：纯网 vs v3.0 (+33.1 1T / +29.6 4T)、完整 v3.1 vs v3.0 (+48.3 1T / +47.2 4T / +66.8 TC)、vs HCE (+516.1 1T / +619.4 4T)
+[x] 完成 56.32M 数据平台 + --ft-wd 8e-4 正则化 L1=512（-0.7 Elo @ mt80）实证门控并更新文档（不将 training/ 提交入库）
 ```

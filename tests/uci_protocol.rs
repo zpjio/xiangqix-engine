@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn uci_subprocess_handshake_multipv_and_async_stop() {
@@ -333,6 +333,139 @@ fn uci_evalfile_v1_updates_eval_and_searches_cleanly() {
         line.clear();
     }
     assert!(got_bestmove, "expected bestmove using loaded .xqnn v1");
+
+    writeln!(stdin, "quit").unwrap();
+    stdin.flush().unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn uci_evalfile_hot_swap_across_256_384_512_and_ponderhit_clock() {
+    struct TempCleanup(std::path::PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let p256 = std::env::temp_dir().join(format!("xiangqix_swap_256_{pid}.xqnn"));
+    let p384 = std::env::temp_dir().join(format!("xiangqix_swap_384_{pid}.xqnn"));
+    let p512 = std::env::temp_dir().join(format!("xiangqix_swap_512_{pid}.xqnn"));
+    let _g256 = TempCleanup(p256.clone());
+    let _g384 = TempCleanup(p384.clone());
+    let _g512 = TempCleanup(p512.clone());
+
+    xiangqix_engine::NnueWeights::new_deterministic_test_with_l1(256)
+        .save_to_file(&p256)
+        .expect("save L1=256 net");
+    xiangqix_engine::NnueWeights::new_deterministic_test_with_l1(384)
+        .save_to_file(&p384)
+        .expect("save L1=384 net");
+    xiangqix_engine::NnueWeights::new_deterministic_test_with_l1(512)
+        .save_to_file(&p512)
+        .expect("save L1=512 net");
+
+    let bin = env!("CARGO_BIN_EXE_xiangqix-engine");
+    let mut child = Command::new(bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xiangqix-engine");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+
+    writeln!(stdin, "uci").unwrap();
+    stdin.flush().unwrap();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim() == "uciok" {
+            break;
+        }
+        line.clear();
+    }
+
+    writeln!(stdin, "setoption name Threads value 2").unwrap();
+    for (label, path) in [
+        ("256", &p256),
+        ("384", &p384),
+        ("512", &p512),
+        ("256", &p256),
+    ] {
+        writeln!(stdin, "setoption name EvalFile value {}", path.display()).unwrap();
+        writeln!(stdin, "isready").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "readyok", "isready failed after {label}");
+
+        writeln!(stdin, "position startpos").unwrap();
+        writeln!(stdin, "eval").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(
+            line.contains("mode=nnue "),
+            "expected mode=nnue after swapping to L1={label}, got: {line}"
+        );
+
+        writeln!(stdin, "go depth 3").unwrap();
+        stdin.flush().unwrap();
+        let mut best_mv: Option<String> = None;
+        line.clear();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("bestmove ") {
+                best_mv = rest.split_whitespace().next().map(str::to_string);
+                break;
+            }
+            line.clear();
+        }
+        let bm = best_mv.expect("expected bestmove after swap");
+        assert_eq!(bm.len(), 4, "invalid bestmove {bm} after L1={label}");
+    }
+
+    // Verify ponderhit starts post-ponder clock cleanly instead of instant-aborting
+    writeln!(stdin, "setoption name Threads value 1").unwrap();
+    writeln!(stdin, "isready").unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "readyok");
+
+    writeln!(stdin, "position startpos").unwrap();
+    writeln!(stdin, "go ponder movetime 50").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(75));
+
+    let t0 = Instant::now();
+    writeln!(stdin, "ponderhit").unwrap();
+    stdin.flush().unwrap();
+
+    let mut ponder_bm: Option<String> = None;
+    line.clear();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("bestmove ") {
+            ponder_bm = rest.split_whitespace().next().map(str::to_string);
+            break;
+        }
+        line.clear();
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        ponder_bm.as_deref().is_some_and(|m| m.len() == 4),
+        "expected valid bestmove after ponderhit"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(30) && elapsed < Duration::from_secs(2),
+        "unexpected ponderhit elapsed time: {:?}",
+        elapsed
+    );
 
     writeln!(stdin, "quit").unwrap();
     stdin.flush().unwrap();
