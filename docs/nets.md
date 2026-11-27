@@ -1,0 +1,33 @@
+# 正式发布权重清单（`.xqnn`）
+
+权重文件**不进 git 仓库**（避免二进制历史膨胀），统一挂 [GitHub Releases](https://github.com/zpjio/xiangqix-engine/releases) 附件分发。本清单是权重与版本的唯一对应表，发布新版本时在此追加一行并附 SHA256。
+
+## 使用方式
+
+```bash
+# 权重通过 --evalfile 传入，必须与二进制版本配对（架构参数烧在权重头里）
+xiangqix-engine --evalfile xiangqix_v3_1.xqnn
+```
+
+下载后请先校验 SHA256：
+
+```bash
+sha256sum xiangqix_v3_1.xqnn
+```
+
+## 版本清单
+
+| 权重文件 | 大小 (bytes) | SHA256 | 配套二进制 | 说明 |
+|---|---|---|---|---|
+| `xiangqix_v1_0.xqnn` | 3,879,500 | `df24cecdbcd465ea6510b52a30046731f5bb77c7c9c3b6179d4bd357fac002ce` | v1.0 | 正式基线（所有 Elo 对照的锚点） |
+| `xiangqix_v1_1.xqnn` | 3,879,500 | `311e167a01df30d929487d6cb80d50b2e513b59ca53cd9070a1afd967bf9ed45` | v1.1 | Track2 网络（Factorizer + SWA + DAgger R2） |
+| `xiangqix_v2.xqnn` | 3,879,500 | `a2f186308386bd86e6c87ae341a6ef06a6f9a0a881799c87f95514066927a77a` | v2.0 | 30M 样本，val_mse 0.006054 |
+| `xiangqix_v3.xqnn` | 5,819,212 | `c2adfa1ba834e0a6aee51739d54d292ffabb99925c91828dc70d5b7eb7e6095a` | v3.0 | L1=384，37M 样本，val_mse 0.005790 |
+| `xiangqix_v3_1.xqnn` | 5,819,212 | `21f873ce17330c61ea245bae7324082b505a02fb6fefaa51beee894b286064e6` | v3.1 | **当前最新正式版**，55M 样本，val_mse 0.005051 |
+
+## 发版纪律
+
+1. 只有**通过全部 SPRT 门控并采纳**的权重才进本清单（候补区实验网络不发版）。
+2. 发布流程：tag 对应二进制 commit → `cargo build --release` → 产物二进制 + `.xqnn` 一起挂 GitHub Release → 在本表追加行。
+3. 中间态权重（`*.pt`、实验性 `.xqnn`）保留在本地 `training/nets/`，不发布。
+4. 仓库与发布产物保持 clean-room：任何第三方引擎组件（二进制、权重、数据）**永不提交、永不分发**，仅限本地训练管线使用。

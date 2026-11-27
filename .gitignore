@@ -1,5 +1,6 @@
 /target/
-Cargo.lock
+# Cargo.lock is committed: this repo builds a binary crate, the lockfile pins
+# reproducible dependency versions for CI and release builds.
 **/*.rs.bk
 *.swp
 .DS_Store
