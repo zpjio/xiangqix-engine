@@ -10,6 +10,8 @@ authors = ["XiangqiX / 象棋X contributors"]
 [lib]
 name = "xiangqix_engine"
 path = "src/lib.rs"
+# staticlib/cdylib: mobile (iOS/Android) and FFI embedding targets
+crate-type = ["lib", "staticlib", "cdylib"]
 
 [[bin]]
 name = "xiangqix-engine"

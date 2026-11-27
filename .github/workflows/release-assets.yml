@@ -1,0 +1,114 @@
+name: release-assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build assets for (e.g. v3.1.0)"
+        required: true
+
+jobs:
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14 # Apple Silicon
+            target: aarch64-apple-darwin
+          - os: macos-13 # Intel
+            target: x86_64-apple-darwin
+          - os: windows-latest # x64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo build --release
+
+      - name: Package binary
+        shell: bash
+        run: |
+          name="xiangqix-engine-${{ inputs.tag }}-${{ matrix.target }}"
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/xiangqix-engine.exe "dist/${name}.exe"
+          else
+            cp target/release/xiangqix-engine "dist/${name}"
+          fi
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber
+
+  android:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            clang: aarch64-linux-android24-clang
+          - target: armv7-linux-androideabi
+            clang: armv7a-linux-androideabi24-clang
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Build bin + cdylib
+        run: |
+          NDK_BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cargo build --release --target ${{ matrix.target }} \
+            --config "target.${{ matrix.target }}.linker=${NDK_BIN}/${{ matrix.clang }}"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/xiangqix-engine" \
+             "dist/xiangqix-engine-${{ inputs.tag }}-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/libxiangqix_engine.so" \
+             "dist/libxiangqix_engine-${{ inputs.tag }}-${{ matrix.target }}.so"
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber
+
+  ios:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Build staticlib
+        run: cargo build --release --target aarch64-apple-ios --lib
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-ios/release/libxiangqix_engine.a \
+             dist/libxiangqix_engine-${{ inputs.tag }}-aarch64-apple-ios.a
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber
