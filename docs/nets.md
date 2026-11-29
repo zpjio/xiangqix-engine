@@ -23,7 +23,8 @@ sha256sum xiangqix_v3_1.xqnn
 | `xiangqix_v1_1.xqnn` | 3,879,500 | `311e167a01df30d929487d6cb80d50b2e513b59ca53cd9070a1afd967bf9ed45` | v1.1 | Track2 网络（Factorizer + SWA + DAgger R2） |
 | `xiangqix_v2.xqnn` | 3,879,500 | `a2f186308386bd86e6c87ae341a6ef06a6f9a0a881799c87f95514066927a77a` | v2.0 | 30M 样本，val_mse 0.006054 |
 | `xiangqix_v3.xqnn` | 5,819,212 | `c2adfa1ba834e0a6aee51739d54d292ffabb99925c91828dc70d5b7eb7e6095a` | v3.0 | L1=384，37M 样本，val_mse 0.005790 |
-| `xiangqix_v3_1.xqnn` | 5,819,212 | `21f873ce17330c61ea245bae7324082b505a02fb6fefaa51beee894b286064e6` | v3.1 | **当前最新正式版**，55M 样本，val_mse 0.005051 |
+| `xiangqix_v3_1.xqnn` | 5,819,212 | `21f873ce17330c61ea245bae7324082b505a02fb6fefaa51beee894b286064e6` | v3.1 | 55M 样本，val_mse 0.005051 |
+| `xiangqix_v4_0.xqnn` | 5,857,100 | `427bbcaf06492262237efe871c481216f3548222932030af1d1c6f9ffd9ecba9` | v4.0 | **当前最新正式版**，`.xqnn` v2 架构（L1=384 + Slot-31 passthrough），STE QAT，77M 样本，val_mse 0.003980 |
 
 ## 发版纪律
 
