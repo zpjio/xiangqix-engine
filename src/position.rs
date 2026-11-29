@@ -2,11 +2,14 @@
 
 use crate::attacks::{
     advisor_attacks, cannon_capture_attacks, cannon_threat_attacks, elephant_attacks, king_attacks,
-    knight_attackers_to, knight_attacks, pawn_attackers_to, pawn_attacks, rook_attacks,
+    king_cross_mask, king_pin_candidates, knight_attackers_to, knight_attacks, pawn_attackers_to,
+    pawn_attacks, rook_attacks,
 };
 use crate::bitboard::{Bitboard, FILE_MASKS};
 use crate::eval::hce::{pst_eg, pst_mg, PIECE_PHASE};
-use crate::types::{Color, Move, Piece, PieceKind, Square, FILES, NUM_PIECES, NUM_SQUARES, RANKS};
+use crate::types::{
+    Color, Move, Piece, PieceKind, Square, FILES, NUM_PIECES, NUM_PIECE_KINDS, NUM_SQUARES, RANKS,
+};
 use crate::zobrist::{piece_key, side_key};
 
 pub const START_FEN: &str = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
@@ -55,6 +58,8 @@ pub struct UndoInfo {
 pub struct Position {
     pub bb_pieces: [Bitboard; NUM_PIECES],
     pub bb_colors: [Bitboard; 2],
+    pub piece_counts: [[u8; NUM_PIECE_KINDS]; 2],
+    pub total_pieces: u8,
     pub occ: Bitboard,
     pub occ_file: Bitboard,
     pub board: [Option<Piece>; NUM_SQUARES],
@@ -82,6 +87,8 @@ impl Position {
         Self {
             bb_pieces: [Bitboard::EMPTY; NUM_PIECES],
             bb_colors: [Bitboard::EMPTY; 2],
+            piece_counts: [[0; NUM_PIECE_KINDS]; 2],
+            total_pieces: 0,
             occ: Bitboard::EMPTY,
             occ_file: Bitboard::EMPTY,
             board: [None; NUM_SQUARES],
@@ -126,6 +133,8 @@ impl Position {
         self.bb_pieces[piece.index()].set_bit(sq);
         let c = piece.color().index();
         self.bb_colors[c].set_bit(sq);
+        self.piece_counts[c][piece.kind().index()] += 1;
+        self.total_pieces += 1;
         self.occ.set_bit(sq);
         self.occ_file.0 |= 1u128 << sq.file_rot_index();
         let key = piece_key(piece, sq);
@@ -146,6 +155,8 @@ impl Position {
         self.bb_pieces[piece.index()].clear_bit(sq);
         let c = piece.color().index();
         self.bb_colors[c].clear_bit(sq);
+        self.piece_counts[c][piece.kind().index()] -= 1;
+        self.total_pieces -= 1;
         self.occ.clear_bit(sq);
         self.occ_file.0 &= !(1u128 << sq.file_rot_index());
         let key = piece_key(piece, sq);
@@ -436,8 +447,7 @@ impl Position {
         self.hash ^= side_key();
 
         let is_capture = undo.captured.is_some();
-        // Irreversible captures can never belong to a repetition cycle, so only compute
-        // `gave_check` on quiet moves where repetition detection and search reuse it.
+        // Only quiet moves pay for gave_check tracking; capture TT/LMR checks use in_check_current.
         let gave_check = if is_capture {
             false
         } else {
@@ -456,14 +466,14 @@ impl Position {
         undo
     }
 
-    /// True if the most recent move in `history` was a quiet move that gave check.
+    /// True if the most recent quiet move in `history` gave check.
     #[inline]
     pub fn last_move_gave_check(&self) -> bool {
         self.history.last().is_some_and(|h| h.gave_check)
     }
 
     /// True if `self.side` is currently in check, reusing `HistoryEntry::gave_check`
-    /// in `O(1)` when the previous move was a normal quiet move.
+    /// in `O(1)` when the previous move was a quiet non-null move.
     #[inline]
     pub fn in_check_current(&self) -> bool {
         match self.history.last() {
@@ -498,6 +508,18 @@ impl Position {
 
     #[inline]
     pub fn try_make_move(&mut self, mv: Move) -> Option<UndoInfo> {
+        let known_not_in_check = self
+            .history
+            .last()
+            .is_some_and(|h| !h.is_capture && !h.mv.is_none() && !h.gave_check);
+        self.try_make_move_fast(mv, !known_not_in_check)
+    }
+
+    /// Fast pseudo-legal-to-legal transition skipping full `is_in_check(mover)` whenever
+    /// `!currently_in_check` and moving a non-King piece cannot expose a slider, Cannon-screen,
+    /// flying-general, or diagonal Knight-leg check against `mover`'s King.
+    #[inline]
+    pub fn try_make_move_fast(&mut self, mv: Move, currently_in_check: bool) -> Option<UndoInfo> {
         let from = mv.from_sq();
         let to = mv.to_sq();
         let mover = self.side;
@@ -511,7 +533,33 @@ impl Position {
         }
         self.move_piece_board_only(from, to, moved);
 
-        if self.is_in_check(mover) {
+        let need_verify = if currently_in_check || moved.kind() == PieceKind::King {
+            true
+        } else {
+            let ksq = self.king_sq[mover.index()];
+            let cross = king_cross_mask(ksq);
+            let pin_cands = king_pin_candidates(ksq);
+            let from_bit = 1u128 << from.0;
+            let to_bit = 1u128 << to.0;
+            let touches_cross = ((from_bit | to_bit) & cross.0) != 0;
+            let touches_diag_leg = (from_bit & (pin_cands.0 & !cross.0)) != 0;
+            if !touches_cross && !touches_diag_leg {
+                false
+            } else {
+                let opp = mover.opposite();
+                let slider_threat = touches_cross && {
+                    let sliders = self.bb_pieces[Piece::new(opp, PieceKind::Rook).index()]
+                        | self.bb_pieces[Piece::new(opp, PieceKind::Cannon).index()]
+                        | self.bb_pieces[Piece::new(opp, PieceKind::King).index()];
+                    (sliders & cross).is_not_empty()
+                };
+                let knight_threat = touches_diag_leg
+                    && self.piece_counts[opp.index()][PieceKind::Knight.index()] > 0;
+                slider_threat || knight_threat
+            }
+        };
+
+        if need_verify && self.is_in_check(mover) {
             self.move_piece_board_only(to, from, moved);
             if let Some(cap) = captured {
                 self.restore_board_piece(to, cap);
@@ -558,8 +606,6 @@ impl Position {
         self.side = mover.opposite();
 
         let is_capture = captured.is_some();
-        // Irreversible captures can never belong to a repetition cycle, so only compute
-        // `gave_check` on quiet moves where repetition detection and search reuse it.
         let gave_check = if is_capture {
             false
         } else {
@@ -687,10 +733,12 @@ impl Position {
     /// True if `side` has at least one Rook, Knight, Cannon, or Pawn (used for NMP zugzwang guard).
     #[inline]
     pub fn has_attacking_material(&self, color: Color) -> bool {
-        self.bb_pieces[Piece::new(color, PieceKind::Rook).index()].is_not_empty()
-            || self.bb_pieces[Piece::new(color, PieceKind::Knight).index()].is_not_empty()
-            || self.bb_pieces[Piece::new(color, PieceKind::Cannon).index()].is_not_empty()
-            || self.bb_pieces[Piece::new(color, PieceKind::Pawn).index()].is_not_empty()
+        let pc = &self.piece_counts[color.index()];
+        (pc[PieceKind::Rook.index()]
+            | pc[PieceKind::Knight.index()]
+            | pc[PieceKind::Cannon.index()]
+            | pc[PieceKind::Pawn.index()])
+            != 0
     }
 
     /// Detects repetition against `history` since the last irreversible capture (`search_ply > 0`
@@ -724,6 +772,9 @@ impl Position {
         while i > 0 {
             i -= 1;
             let entry = &self.history[i];
+            if entry.is_capture || entry.mv.is_none() {
+                break;
+            }
             if entry.mover == us {
                 us_all_checks &= entry.gave_check;
             } else {
@@ -757,9 +808,6 @@ impl Position {
                     };
                 }
             }
-            if entry.is_capture || entry.mv.is_none() {
-                break;
-            }
         }
         RepetitionKind::None
     }
@@ -769,6 +817,8 @@ impl Position {
         Self {
             bb_pieces: self.bb_pieces,
             bb_colors: self.bb_colors,
+            piece_counts: self.piece_counts,
+            total_pieces: self.total_pieces,
             occ: self.occ,
             occ_file: self.occ_file,
             board: self.board,
@@ -806,6 +856,8 @@ impl Position {
         self.board[sq.index()] = None;
         self.bb_pieces[piece.index()].clear_bit(sq);
         self.bb_colors[piece.color().index()].clear_bit(sq);
+        self.piece_counts[piece.color().index()][piece.kind().index()] -= 1;
+        self.total_pieces -= 1;
         self.occ.clear_bit(sq);
         self.occ_file.0 &= !(1u128 << sq.file_rot_index());
     }
@@ -815,6 +867,8 @@ impl Position {
         self.board[sq.index()] = Some(piece);
         self.bb_pieces[piece.index()].set_bit(sq);
         self.bb_colors[piece.color().index()].set_bit(sq);
+        self.piece_counts[piece.color().index()][piece.kind().index()] += 1;
+        self.total_pieces += 1;
         self.occ.set_bit(sq);
         self.occ_file.0 |= 1u128 << sq.file_rot_index();
     }
@@ -1110,6 +1164,88 @@ mod tests {
                         "attack mismatch for {by:?} sq={sq} in {fen}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn king_cross_fast_legality_matches_full_check() {
+        let mut fens: Vec<String> = vec![
+            START_FEN.into(),
+            // Diagonal knight-leg pin at palace corner OUTSIDE palace (`c2` leg for Red King at `d1`, Black Knight at `b4`)
+            "4k4/9/9/9/9/1n7/9/2P6/3K5/9 w - - 0 1".into(),
+            "4k4/9/9/9/9/7n1/9/6P2/5K3/9 w - - 0 1".into(),
+            // Double-cannon screen removal + empty cannon screen insertion onto King cross
+            "4k4/9/4c4/4c4/9/4R4/9/2N6/4K4/9 w - - 0 1".into(),
+            "4k4/9/9/4c4/9/9/2R6/9/4K4/9 w - - 0 1".into(),
+            // Flying general unblocking + capture of checking slider
+            "4k4/9/9/4r4/9/4R4/9/9/9/4K4 w - - 0 1".into(),
+            "4k4/9/9/9/9/9/4R4/4C4/9/4K4 w - - 0 1".into(),
+        ];
+        // Generate ~2,600 varied positions by walking randomized pseudo-legal & capture plies
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..320 {
+            let mut p = Position::startpos();
+            for _ in 0..10 {
+                let mut ml = crate::movegen::MoveList::new();
+                crate::movegen::generate_legal(&mut p, &mut ml);
+                if ml.len == 0 {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let mv = ml.moves[(seed as usize) % ml.len];
+                p.make_move(mv);
+                fens.push(p.to_fen());
+            }
+        }
+        assert!(fens.len() >= 2500);
+
+        for fen in fens {
+            let mut pos = Position::from_fen(&fen).unwrap();
+            let in_check = pos.is_in_check(pos.side);
+            let mut pseudo = crate::movegen::MoveList::new();
+            crate::movegen::generate_pseudo_legal(&pos, &mut pseudo, false);
+
+            let assert_counts = |p: &Position| {
+                let mut tot = 0u8;
+                for c in [Color::Red, Color::Black] {
+                    for k in 0..NUM_PIECE_KINDS {
+                        let expected = p.bb_pieces[c.index() * NUM_PIECE_KINDS + k].count() as u8;
+                        assert_eq!(
+                            p.piece_counts[c.index()][k],
+                            expected,
+                            "count mismatch {fen}"
+                        );
+                        tot += expected;
+                    }
+                }
+                assert_eq!(p.total_pieces, tot, "total_pieces mismatch {fen}");
+                assert_eq!(p.occ.count() as u8, tot, "occ mismatch {fen}");
+            };
+            assert_counts(&pos);
+
+            for &mv in pseudo.as_slice() {
+                let expected = pos.with_board_move(mv, |p, us| !p.is_in_check(us));
+                let fast = pos.try_make_move_fast(mv, in_check);
+                assert_eq!(
+                    fast.is_some(),
+                    expected,
+                    "fast legality mismatch on {mv} (in_check={in_check}) in {fen}"
+                );
+                if let Some(u) = fast {
+                    assert_counts(&pos);
+                    if u.captured.is_none() {
+                        assert_eq!(
+                            pos.last_move_gave_check(),
+                            pos.is_in_check(pos.side),
+                            "gave_check mismatch on {mv} in {fen}"
+                        );
+                    }
+                    pos.unmake_move(mv, u);
+                }
+                assert_counts(&pos);
             }
         }
     }

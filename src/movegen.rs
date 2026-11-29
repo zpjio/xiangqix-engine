@@ -1,8 +1,9 @@
 //! Stack-allocated move generation and Perft verification.
 
 use crate::attacks::{
-    advisor_attacks, cannon_capture_attacks, elephant_attacks, king_attacks, knight_attackers_to,
-    knight_attacks, pawn_attackers_to, pawn_attacks, rook_attacks,
+    advisor_attacks, cannon_capture_attacks, cannon_threat_attacks, elephant_attacks, king_attacks,
+    king_cross_mask, knight_attackers_to, knight_attacks, pawn_attackers_to, pawn_attacks,
+    rook_attacks, TABLES,
 };
 use crate::bitboard::Bitboard;
 use crate::position::Position;
@@ -351,6 +352,152 @@ pub fn generate_pseudo_legal_evasions(pos: &Position, out: &mut MoveList) {
     }
 }
 
+/// Generates a tight pseudo-legal superset of quiet non-capture checking moves onto empty squares.
+pub fn generate_pseudo_legal_quiet_checks(pos: &Position, out: &mut MoveList) {
+    out.clear();
+    let us = pos.side;
+    let opp = us.opposite();
+    let eksq = pos.king_sq[opp.index()];
+    let occ = pos.occ;
+    let occ_file = pos.occ_file;
+    let empty = !occ;
+    let us_bb = pos.bb_colors[us.index()];
+
+    let eksq_rook_rays = rook_attacks(eksq, occ, occ_file);
+    let eksq_cross = king_cross_mask(eksq);
+
+    // 1. Screen-insertion targets (`垫炮架叫将`) for friendly Cannons unblocked to enemy King.
+    let us_cannons = pos.bb_pieces[Piece::new(us, PieceKind::Cannon).index()];
+    let mut interpose_cannon_targets = Bitboard::EMPTY;
+    for c_sq in us_cannons & eksq_rook_rays {
+        interpose_cannon_targets |= between_orthogonal(eksq, c_sq);
+    }
+
+    // 2. Discovered-check sources (`闪将 / 抽炮架 / 撤马腿闪将`).
+    let mut discovered_from = Bitboard::EMPTY;
+    let us_sliders = pos.bb_pieces[Piece::new(us, PieceKind::Rook).index()]
+        | pos.bb_pieces[Piece::new(us, PieceKind::King).index()];
+    for b_sq in eksq_rook_rays & us_bb {
+        let occ_b = Bitboard(occ.0 & !(1u128 << b_sq.0));
+        let occ_fb = Bitboard(occ_file.0 & !(1u128 << b_sq.file_rot_index()));
+        if (rook_attacks(eksq, occ_b, occ_fb) & us_sliders).is_not_empty() {
+            discovered_from.set_bit(b_sq);
+        }
+    }
+    for c_sq in (us_cannons & eksq_cross) & !eksq_rook_rays {
+        let bet = between_orthogonal(eksq, c_sq);
+        if (bet & occ).count() == 2 {
+            discovered_from |= bet & us_bb;
+        }
+    }
+    let us_knights = pos.bb_pieces[Piece::new(us, PieceKind::Knight).index()];
+    if us_knights.is_not_empty() {
+        let rev_len = TABLES.knight_rev_len[eksq.index()] as usize;
+        for &(leg_u8, srcs) in TABLES.knight_rev[eksq.index()].iter().take(rev_len) {
+            let leg_sq = Square::from_index_unchecked(leg_u8);
+            if us_bb.contains(leg_sq) && (srcs & us_knights).is_not_empty() {
+                discovered_from.set_bit(leg_sq);
+            }
+        }
+    }
+
+    // 3. Direct checking target masks onto empty squares.
+    let rook_direct = eksq_rook_rays & empty;
+    let cannon_direct_off_cross = cannon_threat_attacks(eksq, occ, occ_file) & empty;
+    let knight_direct = knight_attackers_to(eksq, occ) & empty;
+    let pawn_direct = pawn_attackers_to(eksq, us) & empty;
+
+    let push_quiets = |from: Square, targets: Bitboard, out: &mut MoveList| {
+        for to in targets {
+            out.push(Move::new(from, to, false));
+        }
+    };
+
+    // King
+    let ksq = pos.king_sq[us.index()];
+    let king_mask = if discovered_from.contains(ksq) {
+        empty
+    } else {
+        interpose_cannon_targets
+    };
+    push_quiets(ksq, king_attacks(ksq) & king_mask, out);
+
+    // Advisors
+    for from in pos.bb_pieces[Piece::new(us, PieceKind::Advisor).index()] {
+        let mask = if discovered_from.contains(from) {
+            empty
+        } else {
+            interpose_cannon_targets
+        };
+        push_quiets(from, advisor_attacks(from) & mask, out);
+    }
+
+    // Elephants
+    for from in pos.bb_pieces[Piece::new(us, PieceKind::Elephant).index()] {
+        let mask = if discovered_from.contains(from) {
+            empty
+        } else {
+            interpose_cannon_targets
+        };
+        push_quiets(from, elephant_attacks(from, occ) & mask, out);
+    }
+
+    // Knights
+    for from in us_knights {
+        let mask = if discovered_from.contains(from) {
+            empty
+        } else {
+            knight_direct | interpose_cannon_targets
+        };
+        push_quiets(from, knight_attacks(from, occ) & mask, out);
+    }
+
+    // Rooks
+    for from in pos.bb_pieces[Piece::new(us, PieceKind::Rook).index()] {
+        let mask = if discovered_from.contains(from) {
+            empty
+        } else {
+            rook_direct | interpose_cannon_targets
+        };
+        push_quiets(from, rook_attacks(from, occ, occ_file) & mask, out);
+    }
+
+    // Cannons
+    for from in us_cannons {
+        let slide = rook_attacks(from, occ, occ_file) & empty;
+        if discovered_from.contains(from) {
+            push_quiets(from, slide, out);
+        } else if eksq_cross.contains(from) {
+            let occ_b = Bitboard(occ.0 & !(1u128 << from.0));
+            let occ_fb = Bitboard(occ_file.0 & !(1u128 << from.file_rot_index()));
+            let c_direct = cannon_threat_attacks(eksq, occ_b, occ_fb) & empty;
+            let mut other_interpose = Bitboard::EMPTY;
+            for other_c in us_cannons & eksq_rook_rays {
+                if other_c != from {
+                    other_interpose |= between_orthogonal(eksq, other_c);
+                }
+            }
+            push_quiets(from, slide & (c_direct | other_interpose), out);
+        } else {
+            push_quiets(
+                from,
+                slide & (cannon_direct_off_cross | interpose_cannon_targets),
+                out,
+            );
+        }
+    }
+
+    // Pawns
+    for from in pos.bb_pieces[Piece::new(us, PieceKind::Pawn).index()] {
+        let mask = if discovered_from.contains(from) {
+            empty
+        } else {
+            pawn_direct | interpose_cannon_targets
+        };
+        push_quiets(from, pawn_attacks(us, from) & mask, out);
+    }
+}
+
 pub fn generate_legal(pos: &mut Position, out: &mut MoveList) {
     let mut pseudo = MoveList::new();
     generate_pseudo_legal(pos, &mut pseudo, false);
@@ -529,5 +676,72 @@ mod tests {
             checked > 0,
             "expected recursive sweep to hit in-check nodes"
         );
+    }
+
+    #[test]
+    fn quiet_checks_match_exhaustive_legal_checks() {
+        let mut fens: Vec<String> = vec![
+            crate::position::START_FEN.into(),
+            // Hollow cannon interpose & double cannons on e-file
+            "4k4/9/9/9/9/4C4/9/3C5/9/4K4 w - - 0 1".into(),
+            // 2-screen cannon discovered check (e5 Cannon, e6/e7 blockers -> moving e6 or e7 discovers!)
+            "4k4/9/4p4/4P4/4C4/9/9/9/9/3K5 w - - 0 1".into(),
+            // Diagonal knight-leg discovered check (Red Pawn at d8 blocks Red Knight at c7 aiming d9)
+            "4k4/3P5/2N6/9/9/9/9/9/9/3K5 w - - 0 1".into(),
+            // Rook & Flying-general discovered check
+            "4k4/9/9/9/4P4/4R4/9/9/9/4K4 w - - 0 1".into(),
+            "4k4/9/9/9/4A4/9/9/9/9/4K4 w - - 0 1".into(),
+            // Cannon already on eksq cross sliding sideways
+            "3ak4/9/9/4C4/9/9/9/9/9/3AK4 w - - 0 1".into(),
+            "2bakab2/4n4/4c4/p1p1p1p1p/4r4/2P3P2/P3P3P/1C2C1N2/9/RNBAKABR1 w - - 0 1".into(),
+        ];
+
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        for _ in 0..320 {
+            let mut p = Position::startpos();
+            for _ in 0..10 {
+                let mut ml = MoveList::new();
+                generate_legal(&mut p, &mut ml);
+                if ml.len == 0 {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let mv = ml.moves[(seed as usize) % ml.len];
+                p.make_move(mv);
+                fens.push(p.to_fen());
+            }
+        }
+        assert!(fens.len() >= 2500);
+
+        for fen in fens {
+            let mut pos = Position::from_fen(&fen).unwrap();
+            assert!(
+                !pos.is_in_check(pos.side.opposite()),
+                "illegal test fen {fen}"
+            );
+            let mut qc = MoveList::new();
+            generate_pseudo_legal_quiet_checks(&pos, &mut qc);
+            let mut qc_seen = HashSet::new();
+            let mut qc_legal = HashSet::new();
+            for &mv in qc.as_slice() {
+                assert!(qc_seen.insert(mv.0), "duplicate quiet check {mv} in {fen}");
+                assert!(!mv.is_capture());
+                if pos.is_legal_and_gives_check(mv) {
+                    qc_legal.insert(mv.0);
+                }
+            }
+
+            let mut all_quiets = MoveList::new();
+            generate_pseudo_legal_quiets(&pos, &mut all_quiets);
+            let mut expected = HashSet::new();
+            for &mv in all_quiets.as_slice() {
+                if pos.is_legal_and_gives_check(mv) {
+                    expected.insert(mv.0);
+                }
+            }
+            assert_eq!(qc_legal, expected, "quiet check mismatch in {fen}");
+        }
     }
 }

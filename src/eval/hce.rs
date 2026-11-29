@@ -590,9 +590,9 @@ impl HceEvaluator {
     #[inline]
     pub fn has_winning_material(pos: &Position) -> bool {
         pos.phase > 0
-            || (pos.bb_pieces[Piece::new(Color::Red, PieceKind::Pawn).index()]
-                | pos.bb_pieces[Piece::new(Color::Black, PieceKind::Pawn).index()])
-            .is_not_empty()
+            || (pos.piece_counts[0][PieceKind::Pawn.index()]
+                | pos.piece_counts[1][PieceKind::Pawn.index()])
+                != 0
     }
 
     pub fn evaluate_with_params(pos: &Position, params: &HceParams) -> i32 {
@@ -645,7 +645,7 @@ impl HceEvaluator {
         if !Self::has_winning_material(pos) {
             return 0;
         }
-        let raw = weights.evaluate_accumulator(acc, pos.side, pos.occ.count() as usize);
+        let raw = weights.evaluate_accumulator(acc, pos.side, pos.total_pieces as usize);
         let scaled = if pos.phase <= 16 {
             let us_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side);
             let them_mat = crate::endgame::EndgameMaterial::from_position(pos, pos.side.opposite());
@@ -761,14 +761,14 @@ mod tests {
 
     #[test]
     fn hce_hollow_cannon_and_drawish_endgame_direction() {
-        // Hollow cannon on e-file gives substantial boost over off-file cannon
-        let hollow = Position::from_fen("3ak4/9/9/9/9/9/9/9/4C4/4K4 w - - 0 1").unwrap();
-        let side = Position::from_fen("3ak4/9/9/9/9/9/9/9/2C6/4K4 w - - 0 1").unwrap();
+        // Hollow cannon on e-file with Advisor screen gives substantial boost over off-file cannon
+        let hollow = Position::from_fen("3ak4/9/9/9/9/9/9/9/4C4/3AK4 w - - 0 1").unwrap();
+        let side = Position::from_fen("3ak4/9/9/9/9/9/9/9/2C6/3AK4 w - - 0 1").unwrap();
         assert!(HceEvaluator::evaluate_hce(&hollow) > HceEvaluator::evaluate_hce(&side) + 50);
 
         // Single cannon vs full advisors+elephants scales drawishly below bare 400cp material
         let single_cannon_vs_full =
-            Position::from_fen("2bakab2/9/4b4/9/9/9/9/4C4/9/4K4 w - - 0 1").unwrap();
+            Position::from_fen("2bakab2/9/9/9/9/9/9/4C4/9/4K4 w - - 0 1").unwrap();
         let sc = HceEvaluator::evaluate_hce(&single_cannon_vs_full);
         assert!(sc < 120, "expected drawish scaling, got {sc}");
     }

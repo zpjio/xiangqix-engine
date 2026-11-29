@@ -1,7 +1,7 @@
 //! Iterative-deepening PVS + Lazy SMP + Aspiration + QSearch(TT+SEE) + NMP/Verif + RFP + Razoring + IIR + LMP + Futility + SEE Pruning + LMR.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::bitboard::Bitboard;
@@ -165,14 +165,231 @@ impl WorkerState {
     }
 }
 
+struct HelperJob {
+    pos: Position,
+    root_moves: MoveList,
+    tt: Arc<TranspositionTable>,
+    active_nnue: Option<Arc<NnueWeights>>,
+    lmr: Arc<[[i32; 64]; 64]>,
+    params: SearchParams,
+    contempt: i32,
+    tm: Arc<TimeManager>,
+    stop_flag: Arc<AtomicBool>,
+    helper_stop: Arc<AtomicBool>,
+    shared_nodes: Arc<AtomicU64>,
+}
+
+struct PoolInner {
+    shutdown: bool,
+    job_id: u64,
+    clear_epoch: u64,
+    finny_epoch: u64,
+    active_helpers: usize,
+    pending: usize,
+    job: Option<Arc<HelperJob>>,
+    results: Vec<HelperResult>,
+}
+
+struct WorkerPool {
+    shared: Arc<(Mutex<PoolInner>, Condvar, Condvar)>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(PoolInner {
+                    shutdown: false,
+                    job_id: 0,
+                    clear_epoch: 0,
+                    finny_epoch: 0,
+                    active_helpers: 0,
+                    pending: 0,
+                    job: None,
+                    results: Vec::new(),
+                }),
+                Condvar::new(),
+                Condvar::new(),
+            )),
+            handles: Vec::new(),
+        }
+    }
+
+    fn ensure_workers(&mut self, needed_helpers: usize) {
+        if self.handles.len() >= needed_helpers {
+            return;
+        }
+        let (init_job_id, init_clear, init_finny) = {
+            let guard = self.shared.0.lock().expect("pool lock");
+            (guard.job_id, guard.clear_epoch, guard.finny_epoch)
+        };
+        while self.handles.len() < needed_helpers {
+            let tid = self.handles.len() + 1;
+            let shared = Arc::clone(&self.shared);
+            let handle = thread::spawn(move || {
+                let mut state = WorkerState::new();
+                let mut last_job_id = init_job_id;
+                let mut last_clear_epoch = init_clear;
+                let mut last_finny_epoch = init_finny;
+                loop {
+                    let (job, cur_clear, cur_finny) = {
+                        let (lock, job_cv, _) = &*shared;
+                        let mut guard = lock.lock().expect("pool lock");
+                        loop {
+                            if guard.shutdown {
+                                return;
+                            }
+                            if guard.job_id != last_job_id {
+                                last_job_id = guard.job_id;
+                                if tid <= guard.active_helpers {
+                                    if let Some(ref job) = guard.job {
+                                        break (
+                                            Arc::clone(job),
+                                            guard.clear_epoch,
+                                            guard.finny_epoch,
+                                        );
+                                    }
+                                }
+                            }
+                            guard = job_cv.wait(guard).expect("pool wait");
+                        }
+                    };
+
+                    struct PendingGuard {
+                        shared: Arc<(Mutex<PoolInner>, Condvar, Condvar)>,
+                        res: Option<HelperResult>,
+                    }
+                    impl Drop for PendingGuard {
+                        fn drop(&mut self) {
+                            let (lock, _, done_cv) = &*self.shared;
+                            let mut guard = lock.lock().expect("pool lock");
+                            if let Some(r) = self.res.take() {
+                                guard.results.push(r);
+                            }
+                            guard.pending = guard.pending.saturating_sub(1);
+                            if guard.pending == 0 {
+                                done_cv.notify_one();
+                            }
+                        }
+                    }
+
+                    let mut done_guard = PendingGuard {
+                        shared: Arc::clone(&shared),
+                        res: None,
+                    };
+
+                    if cur_clear != last_clear_epoch {
+                        state.heuristics.clear();
+                        state.finny.reset();
+                        state.last_nnue_ptr = 0;
+                        last_clear_epoch = cur_clear;
+                        last_finny_epoch = cur_finny;
+                    } else {
+                        state.heuristics.decay_history();
+                        if cur_finny != last_finny_epoch {
+                            state.finny.reset();
+                            state.last_nnue_ptr = 0;
+                            last_finny_epoch = cur_finny;
+                        }
+                    }
+
+                    let mut h_pos = job.pos.clone();
+                    let active_nnue = job.active_nnue.as_deref();
+                    prepare_acc_stack(&h_pos, active_nnue, &mut state);
+                    let finny = active_nnue.is_some().then_some(&mut *state.finny);
+                    let mut worker = SearchWorker {
+                        tt: job.tt.as_ref(),
+                        heuristics: &mut state.heuristics,
+                        active_nnue,
+                        acc_stack: &mut state.acc_stack,
+                        finny,
+                        lmr: job.lmr.as_ref(),
+                        params: job.params,
+                        contempt: job.contempt,
+                        tm: job.tm.as_ref(),
+                        stop_flag: job.stop_flag.as_ref(),
+                        helper_stop: Some(job.helper_stop.as_ref()),
+                        shared_nodes: Some(job.shared_nodes.as_ref()),
+                        unflushed_nodes: 0,
+                        root_depth: 1,
+                        pv: PvTable::new(),
+                        nodes: 0,
+                        seldepth: 0,
+                        aborted: false,
+                        allow_abort: true,
+                        prev_moves: [None; MAX_PLY],
+                        eval_stack: [EVAL_NONE_I32; MAX_PLY],
+                        excluded_move: [Move::NONE; MAX_PLY],
+                        root_move_nodes: [0; MAX_MOVES],
+                    };
+                    done_guard.res = worker.run_helper(&mut h_pos, &job.root_moves, tid);
+                    worker.flush_nodes();
+                }
+            });
+            self.handles.push(handle);
+        }
+    }
+
+    fn start_job(&mut self, active_helpers: usize, job: Arc<HelperJob>) {
+        self.ensure_workers(active_helpers);
+        let (lock, job_cv, _) = &*self.shared;
+        let mut guard = lock.lock().expect("pool lock");
+        guard.results.clear();
+        guard.active_helpers = active_helpers;
+        guard.pending = active_helpers;
+        guard.job = Some(job);
+        guard.job_id = guard.job_id.wrapping_add(1);
+        job_cv.notify_all();
+    }
+
+    fn wait_job(&mut self) -> Vec<HelperResult> {
+        let (lock, _, done_cv) = &*self.shared;
+        let mut guard = lock.lock().expect("pool lock");
+        while guard.pending > 0 {
+            guard = done_cv.wait(guard).expect("pool done wait");
+        }
+        guard.job = None;
+        guard.active_helpers = 0;
+        std::mem::take(&mut guard.results)
+    }
+
+    fn bump_clear_epoch(&mut self) {
+        let mut guard = self.shared.0.lock().expect("pool lock");
+        guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
+    }
+
+    fn bump_finny_reset_epoch(&mut self) {
+        let mut guard = self.shared.0.lock().expect("pool lock");
+        guard.finny_epoch = guard.finny_epoch.wrapping_add(1);
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let (lock, job_cv, _) = &*self.shared;
+            let mut guard = lock.lock().expect("pool lock");
+            guard.shutdown = true;
+            job_cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct SearchEngine {
-    tt: TranspositionTable,
+    tt: Arc<TranspositionTable>,
     main_state: WorkerState,
-    helper_states: Vec<WorkerState>,
+    worker_pool: WorkerPool,
     custom_nnue: Option<Arc<NnueWeights>>,
     custom_book: Option<Arc<OpeningBook>>,
     book_nonce: u64,
-    lmr_table: [[i32; 64]; 64],
+    lmr_table: Arc<[[i32; 64]; 64]>,
     pub config: SearchConfig,
 }
 
@@ -261,12 +478,12 @@ struct SearchWorker<'a> {
 
 impl SearchEngine {
     pub fn new(config: SearchConfig) -> Self {
-        let tt = TranspositionTable::new(config.hash_mb);
-        let lmr_table = config.params.build_lmr_table();
+        let tt = Arc::new(TranspositionTable::new(config.hash_mb));
+        let lmr_table = Arc::new(config.params.build_lmr_table());
         Self {
             tt,
             main_state: WorkerState::new(),
-            helper_states: Vec::new(),
+            worker_pool: WorkerPool::new(),
             custom_nnue: None,
             custom_book: None,
             book_nonce: 0,
@@ -277,16 +494,13 @@ impl SearchEngine {
 
     pub fn set_search_params(&mut self, params: SearchParams) {
         self.config.params = params;
-        self.lmr_table = params.build_lmr_table();
+        self.lmr_table = Arc::new(params.build_lmr_table());
     }
 
     fn reset_finny_tables(&mut self) {
         self.main_state.finny.reset();
         self.main_state.last_nnue_ptr = 0;
-        for h in &mut self.helper_states {
-            h.finny.reset();
-            h.last_nnue_ptr = 0;
-        }
+        self.worker_pool.bump_finny_reset_epoch();
     }
 
     #[inline]
@@ -340,16 +554,19 @@ impl SearchEngine {
 
     pub fn set_hash_mb(&mut self, hash_mb: usize) {
         self.config.hash_mb = hash_mb.clamp(1, 4096);
-        self.tt.resize(self.config.hash_mb);
+        if let Some(tt) = Arc::get_mut(&mut self.tt) {
+            tt.resize(self.config.hash_mb);
+        } else {
+            self.tt = Arc::new(TranspositionTable::new(self.config.hash_mb));
+        }
     }
 
     pub fn clear_hash(&mut self) {
         self.tt.clear();
         self.main_state.heuristics.clear();
-        for s in &mut self.helper_states {
-            s.heuristics.clear();
-        }
-        self.reset_finny_tables();
+        self.main_state.finny.reset();
+        self.main_state.last_nnue_ptr = 0;
+        self.worker_pool.bump_clear_epoch();
     }
 
     pub fn search<F>(
@@ -451,15 +668,6 @@ impl SearchEngine {
         self.main_state.heuristics.decay_history();
 
         let num_threads = self.config.threads.clamp(1, 64);
-        if num_threads > 1 {
-            if self.helper_states.len() < num_threads - 1 {
-                self.helper_states
-                    .resize_with(num_threads - 1, WorkerState::new);
-            }
-            for s in self.helper_states.iter_mut().take(num_threads - 1) {
-                s.heuristics.decay_history();
-            }
-        }
 
         let mut eff_limits = limits.clone();
         eff_limits.move_overhead_ms = self.config.move_overhead_ms;
@@ -479,7 +687,12 @@ impl SearchEngine {
             );
         }
 
-        let tm = TimeManager::new(&eff_limits, work_pos.side, default_depth, ponder_flag);
+        let tm = Arc::new(TimeManager::new(
+            &eff_limits,
+            work_pos.side,
+            default_depth,
+            ponder_flag,
+        ));
         let req_multipv = self.config.multipv.clamp(1, 10) as usize;
         let active_pvs = if skill < 20 && req_multipv == 1 {
             root_moves.len.min(4)
@@ -487,86 +700,65 @@ impl SearchEngine {
             req_multipv.min(root_moves.len)
         };
 
-        let tt_ref = &self.tt;
-        let active_nnue = self
+        let active_nnue_arc = self
             .config
             .use_nnue
-            .then_some(self.custom_nnue.as_deref())
+            .then(|| self.custom_nnue.as_ref().map(Arc::clone))
             .flatten();
+        let active_nnue = active_nnue_arc.as_deref();
         let contempt = self.config.contempt.clamp(-100, 100);
         let root_phase = work_pos.phase;
-        let lmr_ref = &self.lmr_table;
         let params = self.config.params;
-        let main_state = &mut self.main_state;
-        let helper_states = &mut self.helper_states[..num_threads.saturating_sub(1)];
 
         let mut best_lines: Vec<SearchLine> = Vec::with_capacity(active_pvs);
         let mut total_nodes = 0u64;
 
-        let shared_nodes = AtomicU64::new(0);
-        let helper_stop = AtomicBool::new(false);
+        let shared_nodes = Arc::new(AtomicU64::new(0));
+        let helper_stop = Arc::new(AtomicBool::new(false));
         let use_smp = num_threads > 1;
 
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(helper_states.len());
-            for (idx, h_state) in helper_states.iter_mut().enumerate() {
-                let tid = idx + 1;
-                let mut h_pos = work_pos.clone();
-                let h_root = root_moves.clone();
-                let tm_ref = &tm;
-                let stop_ref = stop_flag.as_ref();
-                let hs_ref = &helper_stop;
-                let sn_ref = &shared_nodes;
+        if use_smp {
+            let job = Arc::new(HelperJob {
+                pos: work_pos.clone(),
+                root_moves: root_moves.clone(),
+                tt: Arc::clone(&self.tt),
+                active_nnue: active_nnue_arc.as_ref().map(Arc::clone),
+                lmr: Arc::clone(&self.lmr_table),
+                params,
+                contempt,
+                tm: Arc::clone(&tm),
+                stop_flag: Arc::clone(stop_flag),
+                helper_stop: Arc::clone(&helper_stop),
+                shared_nodes: Arc::clone(&shared_nodes),
+            });
+            self.worker_pool.start_job(num_threads - 1, job);
+        }
 
-                handles.push(scope.spawn(move || {
-                    prepare_acc_stack(&h_pos, active_nnue, h_state);
-                    let finny = active_nnue.is_some().then_some(&mut *h_state.finny);
-                    let mut worker = SearchWorker {
-                        tt: tt_ref,
-                        heuristics: &mut h_state.heuristics,
-                        active_nnue,
-                        acc_stack: &mut h_state.acc_stack,
-                        finny,
-                        lmr: lmr_ref,
-                        params,
-                        contempt,
-                        tm: tm_ref,
-                        stop_flag: stop_ref,
-                        helper_stop: Some(hs_ref),
-                        shared_nodes: Some(sn_ref),
-                        unflushed_nodes: 0,
-                        root_depth: 1,
-                        pv: PvTable::new(),
-                        nodes: 0,
-                        seldepth: 0,
-                        aborted: false,
-                        allow_abort: true,
-                        prev_moves: [None; MAX_PLY],
-                        eval_stack: [EVAL_NONE_I32; MAX_PLY],
-                        excluded_move: [Move::NONE; MAX_PLY],
-                        root_move_nodes: [0; MAX_MOVES],
-                    };
-                    let res = worker.run_helper(&mut h_pos, &h_root, tid);
-                    worker.flush_nodes();
-                    res
-                }));
-            }
-
+        {
+            let main_state = &mut self.main_state;
             prepare_acc_stack(&work_pos, active_nnue, main_state);
             let finny = active_nnue.is_some().then_some(&mut *main_state.finny);
             let mut worker = SearchWorker {
-                tt: tt_ref,
+                tt: self.tt.as_ref(),
                 heuristics: &mut main_state.heuristics,
                 active_nnue,
                 acc_stack: &mut main_state.acc_stack,
                 finny,
-                lmr: lmr_ref,
+                lmr: self.lmr_table.as_ref(),
                 params,
                 contempt,
-                tm: &tm,
+                tm: tm.as_ref(),
                 stop_flag: stop_flag.as_ref(),
-                helper_stop: if use_smp { Some(&helper_stop) } else { None },
-                shared_nodes: if use_smp { Some(&shared_nodes) } else { None },
+                helper_stop: if use_smp {
+                    Some(helper_stop.as_ref())
+                } else {
+                    None
+                },
+                shared_nodes: if use_smp {
+                    Some(shared_nodes.as_ref())
+                } else {
+                    None
+                },
                 unflushed_nodes: 0,
                 root_depth: 1,
                 pv: PvTable::new(),
@@ -730,7 +922,7 @@ impl SearchEngine {
                         wdl: compute_wdl(score, mate_in, root_phase),
                         nodes: report_nodes,
                         nps,
-                        hashfull: tt_ref.hashfull(),
+                        hashfull: self.tt.hashfull(),
                         time_ms: elapsed_ms,
                         pv: pv_vec,
                     });
@@ -826,30 +1018,22 @@ impl SearchEngine {
             }
 
             worker.flush_nodes();
-            if use_smp {
-                helper_stop.store(true, Ordering::Relaxed);
-                let mut helper_results = Vec::with_capacity(handles.len());
-                for h in handles {
-                    if let Ok(Some(res)) = h.join() {
-                        helper_results.push(res);
-                    }
-                }
-                total_nodes = shared_nodes.load(Ordering::Relaxed);
-                for line in &mut best_lines {
-                    line.nodes = total_nodes;
-                }
-                if skill == 20 && active_pvs == 1 && !best_lines.is_empty() {
-                    vote_smp_best_line(
-                        &mut best_lines[0],
-                        helper_results,
-                        root_phase,
-                        &mut on_line,
-                    );
-                }
-            } else {
+            if !use_smp {
                 total_nodes = worker.nodes;
             }
-        });
+        }
+
+        if use_smp {
+            helper_stop.store(true, Ordering::Relaxed);
+            let helper_results = self.worker_pool.wait_job();
+            total_nodes = shared_nodes.load(Ordering::Relaxed);
+            for line in &mut best_lines {
+                line.nodes = total_nodes;
+            }
+            if skill == 20 && active_pvs == 1 && !best_lines.is_empty() {
+                vote_smp_best_line(&mut best_lines[0], helper_results, root_phase, &mut on_line);
+            }
+        }
 
         if best_lines.is_empty() {
             let fallback = root_moves.as_slice()[0];
@@ -1072,13 +1256,21 @@ impl<'a> SearchWorker<'a> {
                 continue;
             }
 
+            let mut src_idx = base;
             for cur in (base + 1)..=ply {
                 let d = self.acc_stack[cur].delta;
+                if d.is_null && cur < ply {
+                    continue;
+                }
                 let (left, right) = self.acc_stack.split_at_mut(cur);
-                let prev_entry = &left[cur - 1];
+                let prev_entry = &left[src_idx];
                 let cur_entry = &mut right[0];
                 if d.is_null {
-                    cur_entry.acc.v[p_idx] = prev_entry.acc.v[p_idx];
+                    cur_entry.acc.v[p_idx][..w.l1_size]
+                        .copy_from_slice(&prev_entry.acc.v[p_idx][..w.l1_size]);
+                    if w.l1_size < cur_entry.acc.v[p_idx].len() {
+                        cur_entry.acc.v[p_idx][w.l1_size..].fill(0);
+                    }
                     cur_entry.acc.bucket[p_idx] = prev_entry.acc.bucket[p_idx];
                     cur_entry.acc.mirror_h[p_idx] = prev_entry.acc.mirror_h[p_idx];
                 } else {
@@ -1093,6 +1285,7 @@ impl<'a> SearchWorker<'a> {
                     );
                 }
                 cur_entry.computed[p_idx] = true;
+                src_idx = cur;
             }
         }
     }
@@ -1183,6 +1376,12 @@ impl<'a> SearchWorker<'a> {
         root_moves: &MoveList,
         tid: usize,
     ) -> Option<HelperResult> {
+        const SMP_SKIP_SIZE: [usize; 16] = [1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4];
+        const SMP_SKIP_PHASE: [usize; 16] = [0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3];
+        let skip_idx = tid.saturating_sub(1) % 16;
+        let skip_size = SMP_SKIP_SIZE[skip_idx];
+        let skip_phase = SMP_SKIP_PHASE[skip_idx];
+
         let mut prev_score = 0i32;
         let mut pv_hint = Move::NONE;
         let mut last_best = Move::NONE;
@@ -1192,7 +1391,7 @@ impl<'a> SearchWorker<'a> {
             if self.should_abort() {
                 break;
             }
-            if depth >= 3 && (depth as usize + tid).is_multiple_of(4) {
+            if depth >= 4 && (((depth as usize) + skip_phase) / skip_size) % 2 == 1 {
                 continue;
             }
             self.root_depth = depth as usize;
@@ -1664,7 +1863,7 @@ impl<'a> SearchWorker<'a> {
                         continue;
                     }
                     let moved_piece = pos.piece_at(mv.from_sq()).expect("probcut moved piece");
-                    let Some(undo) = pos.try_make_move(mv) else {
+                    let Some(undo) = pos.try_make_move_fast(mv, false) else {
                         continue;
                     };
                     self.tt.prefetch(pos.hash);
@@ -1789,7 +1988,7 @@ impl<'a> SearchWorker<'a> {
             if prune_move && !pos.is_legal_and_gives_check(mv) {
                 continue;
             }
-            let Some(mut undo) = pos.try_make_move(mv) else {
+            let Some(mut undo) = pos.try_make_move_fast(mv, in_check) else {
                 continue;
             };
             self.tt.prefetch(pos.hash);
@@ -2186,7 +2385,9 @@ impl<'a> SearchWorker<'a> {
             && (in_check || tt_move.is_capture())
             && pos.is_pseudo_legal(tt_move);
         if try_qsearch_tt {
-            if let Some(score) = self.eval_qsearch_move(pos, tt_move, alpha, beta, ply, pv_node) {
+            if let Some(score) =
+                self.eval_qsearch_move(pos, tt_move, alpha, beta, ply, pv_node, in_check)
+            {
                 if self.aborted {
                     return 0;
                 }
@@ -2259,7 +2460,8 @@ impl<'a> SearchWorker<'a> {
                 }
             }
 
-            let Some(score) = self.eval_qsearch_move(pos, mv, alpha, beta, ply, pv_node) else {
+            let Some(score) = self.eval_qsearch_move(pos, mv, alpha, beta, ply, pv_node, in_check)
+            else {
                 continue;
             };
             legal_count += 1;
@@ -2310,6 +2512,7 @@ impl<'a> SearchWorker<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn eval_qsearch_move(
         &mut self,
         pos: &mut Position,
@@ -2318,9 +2521,10 @@ impl<'a> SearchWorker<'a> {
         beta: i32,
         ply: usize,
         pv_node: bool,
+        in_check: bool,
     ) -> Option<i32> {
         let moved_piece = pos.piece_at(mv.from_sq()).expect("qsearch moved piece");
-        let undo = pos.try_make_move(mv)?;
+        let undo = pos.try_make_move_fast(mv, in_check)?;
         self.tt.prefetch(pos.hash);
         self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
         self.prev_moves[ply] = Some((moved_piece.index(), mv.to_sq().index()));
@@ -2535,5 +2739,32 @@ mod tests {
         );
         assert_eq!(line.pv[0], mv_mate);
         assert_eq!(line.mate_in, Some(2));
+    }
+
+    #[test]
+    fn worker_pool_smp_search_and_drop_lifecycle() {
+        let weights = Arc::new(NnueWeights::new_deterministic_test());
+        let mut engine = SearchEngine::new(SearchConfig {
+            hash_mb: 16,
+            threads: 1,
+            ..SearchConfig::default()
+        });
+        engine.set_nnue_weights(Some(weights));
+        let pos = Position::startpos();
+        let stop = Arc::new(AtomicBool::new(false));
+        let limits = SearchLimits {
+            depth: Some(4),
+            ..SearchLimits::default()
+        };
+
+        for t in [1usize, 4, 2, 8, 1] {
+            engine.config.threads = t;
+            if t == 2 {
+                engine.clear_hash();
+            }
+            let out = engine.search(&pos, &limits, &stop, |_| {});
+            assert!(!out.bestmove.is_none());
+            assert!(out.nodes > 0);
+        }
     }
 }

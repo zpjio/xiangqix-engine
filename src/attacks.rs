@@ -1,10 +1,12 @@
 //! Precomputed L1/L2-friendly Xiangqi attack and sliding tables.
 
-use crate::bitboard::{Bitboard, PALACE_MASK};
+use crate::bitboard::{Bitboard, FILE_MASKS, PALACE_MASK, RANK_MASKS};
 use crate::types::{Color, Square, FILES, NUM_SQUARES, RANKS};
 
 pub struct AttackTables {
     pub king: [Bitboard; NUM_SQUARES],
+    pub king_cross: [Bitboard; NUM_SQUARES],
+    pub king_pin_candidates: [Bitboard; NUM_SQUARES],
     pub advisor: [Bitboard; NUM_SQUARES],
     pub pawn: [[Bitboard; NUM_SQUARES]; 2],
     pub pawn_rev: [[Bitboard; NUM_SQUARES]; 2],
@@ -108,6 +110,8 @@ impl AttackTables {
 
         let mut t = Self {
             king: [Bitboard::EMPTY; NUM_SQUARES],
+            king_cross: [Bitboard::EMPTY; NUM_SQUARES],
+            king_pin_candidates: [Bitboard::EMPTY; NUM_SQUARES],
             advisor: [Bitboard::EMPTY; NUM_SQUARES],
             pawn: [[Bitboard::EMPTY; NUM_SQUARES]; 2],
             pawn_rev: [[Bitboard::EMPTY; NUM_SQUARES]; 2],
@@ -295,6 +299,20 @@ impl AttackTables {
                 }
                 t.knight_rev_len[idx] = krlen as u8;
 
+                // King orthogonal cross + all board-valid diagonal neighbors (Knight legs, unconstrained by palace)
+                let cross = RANK_MASKS[rank as usize].0 | FILE_MASKS[file as usize].0;
+                t.king_cross[idx] = Bitboard(cross);
+                let mut diag_legs = Bitboard::EMPTY;
+                let mut di = 0usize;
+                while di < 4 {
+                    let (df, dr) = ADV_STEPS[di];
+                    if let Some(leg) = offset_sq(f_i, r_i, df, dr) {
+                        diag_legs.set_bit(leg);
+                    }
+                    di += 1;
+                }
+                t.king_pin_candidates[idx] = Bitboard(cross | diag_legs.0);
+
                 file += 1;
             }
             rank += 1;
@@ -443,6 +461,16 @@ pub fn pawn_attacks(color: Color, sq: Square) -> Bitboard {
 #[inline]
 pub fn pawn_attackers_to(sq: Square, by: Color) -> Bitboard {
     TABLES.pawn_rev[by.index()][sq.index()]
+}
+
+#[inline]
+pub fn king_cross_mask(sq: Square) -> Bitboard {
+    TABLES.king_cross[sq.index()]
+}
+
+#[inline]
+pub fn king_pin_candidates(sq: Square) -> Bitboard {
+    TABLES.king_pin_candidates[sq.index()]
 }
 
 #[cfg(test)]

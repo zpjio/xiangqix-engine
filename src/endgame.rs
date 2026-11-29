@@ -20,21 +20,27 @@ pub struct EndgameMaterial {
 impl EndgameMaterial {
     #[inline]
     pub fn from_position(pos: &Position, color: Color) -> Self {
-        let advisors = pos.bb_pieces[Piece::new(color, PieceKind::Advisor).index()].count() as i32;
-        let elephants =
-            pos.bb_pieces[Piece::new(color, PieceKind::Elephant).index()].count() as i32;
-        let rooks = pos.bb_pieces[Piece::new(color, PieceKind::Rook).index()].count() as i32;
-        let knights = pos.bb_pieces[Piece::new(color, PieceKind::Knight).index()].count() as i32;
-        let cannons = pos.bb_pieces[Piece::new(color, PieceKind::Cannon).index()].count() as i32;
-        let pawns_bb = pos.bb_pieces[Piece::new(color, PieceKind::Pawn).index()];
-        let pawns = pawns_bb.count() as i32;
+        let c = &pos.piece_counts[color.index()];
+        let advisors = c[PieceKind::Advisor.index()] as i32;
+        let elephants = c[PieceKind::Elephant.index()] as i32;
+        let rooks = c[PieceKind::Rook.index()] as i32;
+        let knights = c[PieceKind::Knight.index()] as i32;
+        let cannons = c[PieceKind::Cannon.index()] as i32;
+        let pawns = c[PieceKind::Pawn.index()] as i32;
 
-        let (crossed_mask, back_rank_mask) = match color {
-            Color::Red => (BLACK_HALF, RANK_MASKS[9]),
-            Color::Black => (RED_HALF, RANK_MASKS[0]),
+        let (crossed_pawns, old_pawns) = if pawns == 0 {
+            (0, 0)
+        } else {
+            let pawns_bb = pos.bb_pieces[Piece::new(color, PieceKind::Pawn).index()];
+            let (crossed_mask, back_rank_mask) = match color {
+                Color::Red => (BLACK_HALF, RANK_MASKS[9]),
+                Color::Black => (RED_HALF, RANK_MASKS[0]),
+            };
+            (
+                (pawns_bb & crossed_mask).count() as i32,
+                (pawns_bb & back_rank_mask).count() as i32,
+            )
         };
-        let crossed_pawns = (pawns_bb & crossed_mask).count() as i32;
-        let old_pawns = (pawns_bb & back_rank_mask).count() as i32;
 
         Self {
             advisors,
@@ -72,9 +78,9 @@ pub fn compute_endgame_scale_12(
     let weak_pair_defense =
         weak.advisors >= 2 || weak.elephants >= 2 || (weak.advisors >= 1 && weak.elephants >= 1);
 
-    // 1. Single Rook vs Fortress (单车对炮士象全 / 马士象全)
+    // 1. Single Rook vs Fortress (单车对士象全 / 炮士象全 / 马士象全)
     if strong.rooks == 1 && strong.knights == 0 && strong.cannons == 0 && strong.pawns == 0 {
-        if weak_full_defense && (weak.cannons >= 1 || weak.knights >= 1) {
+        if weak.rooks == 0 && weak_full_defense {
             return 4;
         }
         return 12;
@@ -110,22 +116,54 @@ pub fn compute_endgame_scale_12(
         return 12;
     }
 
-    // 3. Single Cannon without Rooks/Knights (单炮类残局)
+    // 3. Double Cannons without Rooks/Knights (双炮无仕相无兵对士象全例和)
+    if strong.cannons == 2
+        && strong.knights == 0
+        && strong.pawns == 0
+        && strong.advisors == 0
+        && strong.elephants == 0
+        && weak.rooks == 0
+        && weak.knights == 0
+        && weak.cannons == 0
+        && weak.pawns == 0
+        && weak_full_defense
+    {
+        return 3;
+    }
+
+    // 4. Single Cannon without Rooks/Knights (单炮类残局)
     if strong.cannons == 1 && strong.knights == 0 {
         if strong.pawns == 0 {
-            if strong.advisors == 0 && strong.elephants == 0 && weak.non_king_total() == 0 {
-                return 1; // 光杆单炮对光将：绝对无炮架必和
+            if strong.advisors == 0
+                && strong.elephants == 0
+                && weak.rooks == 0
+                && weak.knights == 0
+                && weak.cannons == 0
+                && weak.pawns == 0
+            {
+                if weak.non_king_total() == 0 {
+                    return 1; // 光杆单炮对光将：绝对无炮架必和
+                }
+                if weak.advisors == 1 && weak.elephants == 0 {
+                    return 1; // 无仕相单炮对单士：全局仅一士无法成杀，绝对必和
+                }
             }
             if weak_pair_defense {
                 return 2; // 单炮无兵对双士/双象/士象例和
             }
+        } else if strong.pawns == 1
+            && strong.old_pawns == 1
+            && strong.advisors + strong.elephants == 0
+            && weak_full_defense
+        {
+            return 3; // 无仕相单炮底兵例和士象全
         } else if strong.pawns == 1 && strong.crossed_pawns == 0 && weak_full_defense {
             return 4; // 单炮带未过河兵对士象全
         }
         return 12;
     }
 
-    // 4. Single Knight without Rooks/Cannons (单马类残局)
+    // 5. Single Knight without Rooks/Cannons (单马类残局)
     if strong.knights == 1 && strong.cannons == 0 {
         if strong.pawns == 0 {
             if weak_pair_defense {
@@ -137,6 +175,8 @@ pub fn compute_endgame_scale_12(
             if weak.elephants == 1 {
                 return 5; // 单马对单象难胜
             }
+        } else if strong.pawns == 1 && strong.old_pawns == 1 && weak.advisors >= 2 {
+            return 2; // 单马底兵例和双士
         }
         return 12;
     }
@@ -219,6 +259,44 @@ mod tests {
         let us_p = EndgameMaterial::from_position(&old_pawn, Color::Red);
         let them_p = EndgameMaterial::from_position(&old_pawn, Color::Black);
         assert_eq!(compute_endgame_scale_12(&us_p, &them_p, 100), 1);
+
+        // Single Rook vs bare full defense (1R vs 2A2E) scales drawishly (scale_12 == 4)
+        let rook_vs_full = Position::from_fen("2bakab2/9/9/9/4R4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        let us_r = EndgameMaterial::from_position(&rook_vs_full, Color::Red);
+        let them_r = EndgameMaterial::from_position(&rook_vs_full, Color::Black);
+        assert_eq!(compute_endgame_scale_12(&us_r, &them_r, 600), 4);
+
+        // Bare single Cannon vs single Advisor is an absolute draw (scale_12 == 1)
+        let cannon_vs_adv = Position::from_fen("3ak4/9/9/9/9/9/9/4C4/9/4K4 w - - 0 1").unwrap();
+        let us_ca = EndgameMaterial::from_position(&cannon_vs_adv, Color::Red);
+        let them_ca = EndgameMaterial::from_position(&cannon_vs_adv, Color::Black);
+        assert_eq!(compute_endgame_scale_12(&us_ca, &them_ca, 250), 1);
+
+        // Bare Cannon + back-rank old pawn vs full defense scales drawishly (scale_12 == 3)
+        let cannon_old_pawn =
+            Position::from_fen("2bakabP1/9/9/9/9/9/9/4C4/9/4K4 w - - 0 1").unwrap();
+        let us_co = EndgameMaterial::from_position(&cannon_old_pawn, Color::Red);
+        let them_co = EndgameMaterial::from_position(&cannon_old_pawn, Color::Black);
+        assert_eq!(compute_endgame_scale_12(&us_co, &them_co, 300), 3);
+
+        // Bare Double Cannons vs full defense scales drawishly (scale_12 == 3),
+        // while Double Cannons WITH an own Advisor keeps full winning scale (12)!
+        let bare_2c = Position::from_fen("2bakab2/9/9/9/9/9/9/2C1C4/9/4K4 w - - 0 1").unwrap();
+        let us_2c = EndgameMaterial::from_position(&bare_2c, Color::Red);
+        let them_2c = EndgameMaterial::from_position(&bare_2c, Color::Black);
+        assert_eq!(compute_endgame_scale_12(&us_2c, &them_2c, 500), 3);
+
+        let adv_2c = Position::from_fen("2bakab2/9/9/9/9/9/9/2C1C4/4A4/4K4 w - - 0 1").unwrap();
+        let us_a2c = EndgameMaterial::from_position(&adv_2c, Color::Red);
+        let them_a2c = EndgameMaterial::from_position(&adv_2c, Color::Black);
+        assert_eq!(compute_endgame_scale_12(&us_a2c, &them_a2c, 500), 12);
+
+        // Single Knight + back-rank old pawn vs Pair Advisors scales drawishly (scale_12 == 2)
+        let knight_old_pawn =
+            Position::from_fen("3ak1P2/4a4/9/9/4N4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        let us_no = EndgameMaterial::from_position(&knight_old_pawn, Color::Red);
+        let them_no = EndgameMaterial::from_position(&knight_old_pawn, Color::Black);
+        assert_eq!(compute_endgame_scale_12(&us_no, &them_no, 300), 2);
     }
 
     #[test]

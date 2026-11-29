@@ -27,10 +27,37 @@ pub struct SprtConfig<'a> {
     pub engine2: &'a str,
     pub evalfile1: Option<&'a str>,
     pub evalfile2: Option<&'a str>,
+    pub openings: Option<&'a str>,
     pub games: usize,
     pub limit: MatchLimit,
     pub threads: usize,
     pub concurrency: usize,
+}
+
+/// Loads balanced opening positions from an EPD/FEN file (`#` comments and `| ...` metadata stripped).
+pub fn load_openings_file(path: &str) -> Result<Vec<Position>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read openings file '{path}': {e}"))?;
+    let mut positions = Vec::new();
+    for (idx, raw) in content.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fen_part = trimmed.split('|').next().unwrap_or("").trim();
+        if fen_part.is_empty() {
+            continue;
+        }
+        let pos = Position::from_fen(fen_part)
+            .map_err(|e| format!("invalid FEN at {path}:{}: {e}", idx + 1))?;
+        positions.push(pos);
+    }
+    if positions.is_empty() {
+        return Err(format!(
+            "openings file '{path}' contains no valid FEN positions"
+        ));
+    }
+    Ok(positions)
 }
 
 struct UciSubprocess {
@@ -188,6 +215,7 @@ impl UciSubprocess {
 #[derive(Clone, Copy, Debug)]
 pub struct SpsaConfig<'a> {
     pub evalfile: Option<&'a str>,
+    pub openings: Option<&'a str>,
     pub iters: usize,
     pub games_per_iter: usize,
     pub movetime_ms: u64,
@@ -397,6 +425,12 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
         None
     };
 
+    let openings_book: Option<Arc<Vec<Position>>> = cfg
+        .openings
+        .map(load_openings_file)
+        .transpose()?
+        .map(Arc::new);
+
     let iters = cfg.iters.max(1);
     let pairs = (cfg.games_per_iter / 2).max(1);
     let total_games_per_iter = (pairs * 2) as f64;
@@ -479,6 +513,7 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
                 let wp = &wins_plus;
                 let da = &draws;
                 let lp = &losses_plus;
+                let book = openings_book.as_deref();
 
                 scope.spawn(move || {
                     let stop = Arc::new(AtomicBool::new(false));
@@ -487,10 +522,14 @@ pub fn run_spsa(cfg: SpsaConfig<'_>) -> Result<SearchParams, String> {
                         if pair_idx >= pairs {
                             break;
                         }
-                        let open_seed = 700_000u64
-                            .wrapping_add((k as u64).wrapping_mul(1009))
-                            .wrapping_add((pair_idx as u64).wrapping_mul(17));
-                        let opening = generate_opening_position(open_seed, 4);
+                        let opening = if let Some(positions) = book {
+                            positions[(k * pairs + pair_idx) % positions.len()].clone()
+                        } else {
+                            let open_seed = 700_000u64
+                                .wrapping_add((k as u64).wrapping_mul(1009))
+                                .wrapping_add((pair_idx as u64).wrapping_mul(17));
+                            generate_opening_position(open_seed, 4)
+                        };
 
                         let sa = play_inprocess_game(
                             eng_plus,
@@ -589,6 +628,11 @@ fn erf_approx(x: f64) -> f64 {
 }
 
 pub fn run_sprt(cfg: SprtConfig<'_>) -> Result<(), String> {
+    let openings_book: Option<Arc<Vec<Position>>> = cfg
+        .openings
+        .map(load_openings_file)
+        .transpose()?
+        .map(Arc::new);
     let pairs = (cfg.games / 2).max(1);
     let workers = cfg.concurrency.clamp(1, 64).min(pairs);
     let next_pair = AtomicUsize::new(0);
@@ -599,6 +643,8 @@ pub fn run_sprt(cfg: SprtConfig<'_>) -> Result<(), String> {
     let d_all = AtomicUsize::new(0);
     let l1 = AtomicUsize::new(0);
     let mut first_err: Option<String> = None;
+
+    let book = openings_book.as_deref();
 
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -612,7 +658,11 @@ pub fn run_sprt(cfg: SprtConfig<'_>) -> Result<(), String> {
                     if pair_idx >= pairs {
                         break;
                     }
-                    let opening = generate_opening_position(900_001 + pair_idx as u64 * 17, 4);
+                    let opening = if let Some(positions) = book {
+                        positions[pair_idx % positions.len()].clone()
+                    } else {
+                        generate_opening_position(900_001 + pair_idx as u64 * 17, 4)
+                    };
 
                     // Game A: engine1 = Red, engine2 = Black
                     let red_score_a = play_single_game(&mut p1, &mut p2, &opening, cfg.limit);
@@ -721,4 +771,38 @@ pub fn run_sprt(cfg: SprtConfig<'_>) -> Result<(), String> {
     println!("Elo difference: {elo:+.1} +/- {elo_err:.1}, LOS: {los:.1} %");
     println!("SPRT (H0=0, H1=+20 Elo): LLR = {llr:+.2} [-2.94, 2.94]");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openings_loader_parses_fen_and_epd_lines() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("xiangqix_openings_test_{pid}.epd"));
+        let empty_path = std::env::temp_dir().join(format!("xiangqix_openings_empty_{pid}.epd"));
+
+        let sample = "\
+# UHO balanced openings
+   
+rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1 | +35 | 0.54
+rnbakabnr/9/1c5c1/p1p1p1p1p/9/2P6/P3P1P1P/1C5C1/9/RNBAKABNR b - - 1 1
+";
+        std::fs::write(&path, sample).expect("write valid openings file");
+        let loaded = load_openings_file(&path.display().to_string()).expect("load valid openings");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].side, Color::Red);
+        assert_eq!(loaded[1].side, Color::Black);
+        let _ = std::fs::remove_file(&path);
+
+        std::fs::write(&empty_path, "# comment only\n\n").expect("write empty openings");
+        assert!(load_openings_file(&empty_path.display().to_string()).is_err());
+        let _ = std::fs::remove_file(&empty_path);
+
+        let bad_path = std::env::temp_dir().join(format!("xiangqix_openings_bad_{pid}.epd"));
+        std::fs::write(&bad_path, "not_a_fen | 0 | 0.5\n").expect("write invalid openings");
+        assert!(load_openings_file(&bad_path.display().to_string()).is_err());
+        let _ = std::fs::remove_file(&bad_path);
+    }
 }

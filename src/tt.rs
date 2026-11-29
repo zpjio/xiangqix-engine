@@ -1,6 +1,6 @@
 //! Lockless 64-byte cache-line-aligned 4-way cluster transposition table ready for Lazy SMP.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::types::{score_from_tt, score_to_tt, Move};
 
@@ -126,7 +126,7 @@ fn unpack_static_eval(data: u64) -> i16 {
 pub struct TranspositionTable {
     clusters: Vec<TTCluster>,
     mask: usize,
-    generation: u8,
+    generation: AtomicU8,
 }
 
 impl TranspositionTable {
@@ -137,7 +137,7 @@ impl TranspositionTable {
         Self {
             clusters,
             mask: len - 1,
-            generation: 0,
+            generation: AtomicU8::new(0),
         }
     }
 
@@ -154,7 +154,7 @@ impl TranspositionTable {
             self.clusters = Vec::with_capacity(new_len);
             self.clusters.resize_with(new_len, TTCluster::default);
             self.mask = new_len - 1;
-            self.generation = 0;
+            self.generation.store(0, Ordering::Relaxed);
         } else {
             self.clear();
         }
@@ -170,8 +170,10 @@ impl TranspositionTable {
     }
 
     #[inline]
-    pub fn new_search(&mut self) {
-        self.generation = self.generation.wrapping_add(1) & 0x1f;
+    pub fn new_search(&self) {
+        let prev = self.generation.load(Ordering::Relaxed);
+        self.generation
+            .store(prev.wrapping_add(1) & 0x1f, Ordering::Relaxed);
     }
 
     #[inline]
@@ -233,6 +235,7 @@ impl TranspositionTable {
     ) {
         let idx = (key as usize) & self.mask;
         let cluster = &self.clusters[idx];
+        let cur_gen = self.generation.load(Ordering::Relaxed);
 
         let mut target_idx = 0usize;
         let mut lowest_priority = i32::MAX;
@@ -248,7 +251,7 @@ impl TranspositionTable {
             if same_key {
                 let old_depth = unpack_depth(old_data);
                 let old_gen = unpack_gen(old_data);
-                let should_replace = old_gen != self.generation
+                let should_replace = old_gen != cur_gen
                     || bound == Bound::Exact
                     || depth.saturating_add(2) >= old_depth;
                 if !should_replace {
@@ -271,7 +274,7 @@ impl TranspositionTable {
             if lowest_priority > i32::MIN {
                 let old_depth = unpack_depth(old_data);
                 let old_gen = unpack_gen(old_data);
-                let age_diff = self.generation.wrapping_sub(old_gen) & 0x1f;
+                let age_diff = cur_gen.wrapping_sub(old_gen) & 0x1f;
                 let priority = (old_depth as i32) - (age_diff as i32) * 8
                     + if old_bound == Bound::Exact { 2 } else { 0 };
                 if priority < lowest_priority {
@@ -292,7 +295,7 @@ impl TranspositionTable {
             tt_score,
             depth,
             bound,
-            self.generation,
+            cur_gen,
             stored_tt_pv,
             tt_eval,
         );
@@ -303,12 +306,13 @@ impl TranspositionTable {
 
     /// Estimate occupancy per mille (`0..=1000`) by sampling the first 250 clusters (1000 slots).
     pub fn hashfull(&self) -> u32 {
+        let cur_gen = self.generation.load(Ordering::Relaxed);
         let sample_clusters = self.clusters.len().min(250);
         let mut used = 0u32;
         for cluster in &self.clusters[..sample_clusters] {
             for entry in &cluster.entries {
                 let data = entry.data.load(Ordering::Relaxed);
-                if unpack_bound(data) != Bound::None && unpack_gen(data) == self.generation {
+                if unpack_bound(data) != Bound::None && unpack_gen(data) == cur_gen {
                     used += 1;
                 }
             }
@@ -325,7 +329,7 @@ mod tests {
 
     #[test]
     fn tt_4way_cluster_handles_collisions_and_preserves_move() {
-        let mut tt = TranspositionTable::new(1);
+        let tt = TranspositionTable::new(1);
         let mask = tt.mask as u64;
         // Craft 5 distinct keys that map to cluster index 7
         let k0 = 7u64;

@@ -55,8 +55,8 @@ fn print_help() {
     println!("  xiangqix-engine bench [depth] [threads] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine perft [depth]");
     println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
-    println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
-    println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
+    println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--openings <path.epd>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
+    println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--openings <path.epd>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
     println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--evalfile <net.xqnn>] [--out <file>]");
     println!("  xiangqix-engine tune --data <file> [--epochs N]");
     println!("  xiangqix-engine tune-nnue --data <file> [--epochs N] [--out <net.xqnn>]");
@@ -143,6 +143,7 @@ fn main() -> ExitCode {
             };
             let evalfile1 = parse_flag(&args, "--evalfile1");
             let evalfile2 = parse_flag(&args, "--evalfile2");
+            let openings = parse_flag(&args, "--openings");
             for (flag, ef) in [("--evalfile1", &evalfile1), ("--evalfile2", &evalfile2)] {
                 if let Some(ef) = ef {
                     let special = ef.eq_ignore_ascii_case("none")
@@ -186,6 +187,7 @@ fn main() -> ExitCode {
                 engine2: &engine2,
                 evalfile1: evalfile1.as_deref(),
                 evalfile2: evalfile2.as_deref(),
+                openings: openings.as_deref(),
                 games,
                 limit,
                 threads,
@@ -197,6 +199,7 @@ fn main() -> ExitCode {
         }
         Some("spsa") => {
             let evalfile = parse_flag(&args[1..], "--evalfile");
+            let openings = parse_flag(&args, "--openings");
             let iters = parse_flag(&args, "--iters")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(500);
@@ -222,6 +225,7 @@ fn main() -> ExitCode {
             };
             if let Err(e) = run_spsa(SpsaConfig {
                 evalfile: evalfile.as_deref(),
+                openings: openings.as_deref(),
                 iters,
                 games_per_iter,
                 movetime_ms,

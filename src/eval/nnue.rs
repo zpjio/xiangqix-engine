@@ -1,6 +1,7 @@
-//! Clean-room 6-Bucket King-Bucketed Xiangqi HalfKA NNUE (`7560 -> 256x2 -> 8`)
-//! with SCReLU activation, `aarch64` NEON / `x86_64` AVX2 / scalar inference,
-//! `.xqnn` v1 serialization, Finny Table accumulator cache, and mini-batch AdamW CPU tuner.
+//! Clean-room 6-Bucket King-Bucketed Xiangqi HalfKA NNUE (`7560 -> L1x2 -> 8`)
+//! supporting `.xqnn` v1 (single-layer SCReLU) and `.xqnn` v2 (Pairwise Clamp-Mul + 8-bucket Dual-Activation MLP),
+//! with `aarch64` SDOT (`vdotq_s32`) / NEON / `x86_64` AVX2 (`_mm256_maddubs_epi16`) / scalar inference,
+//! Finny Table accumulator cache, and mini-batch AdamW CPU tuner.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,6 +23,12 @@ pub const QB: i32 = 64;
 pub const EVAL_SCALE: i32 = 400;
 pub const XQNN_MAGIC: &[u8; 4] = b"XQNN";
 pub const XQNN_VERSION: u32 = 1;
+pub const XQNN_VERSION_V2: u32 = 2;
+pub const V2_L2_OUT: usize = 16;
+pub const V2_L3_IN: usize = V2_L2_OUT * 2;
+pub const V2_L1_SIZES: [usize; 2] = [384, 512];
+pub const V2_PW_SCALE: i32 = (QA * QA) >> 9; // 127
+pub const V2_OUT_SCALE: i32 = V2_PW_SCALE * QB; // 127 * 64 = 8128
 
 const XQNN_HEADER_LEN: usize = 36;
 const XQNN_CHECKSUM_LEN: usize = 8;
@@ -32,6 +39,18 @@ pub const fn xqnn_v1_file_len(l1_size: usize) -> usize {
         + (l1_size * 2)
         + (NUM_FEATURES * l1_size * 2)
         + (NUM_OUTPUT_BUCKETS * l1_size * 2) * 2
+        + (NUM_OUTPUT_BUCKETS * 4)
+        + XQNN_CHECKSUM_LEN
+}
+
+/// Computes expected `.xqnn` v2 byte length for `l1_size` (`384 | 512`).
+pub const fn xqnn_v2_file_len(l1_size: usize) -> usize {
+    XQNN_HEADER_LEN
+        + (l1_size * 2)
+        + (NUM_FEATURES * l1_size * 2)
+        + (NUM_OUTPUT_BUCKETS * V2_L2_OUT * l1_size)
+        + (NUM_OUTPUT_BUCKETS * V2_L2_OUT * 4)
+        + (NUM_OUTPUT_BUCKETS * V2_L3_IN * 2)
         + (NUM_OUTPUT_BUCKETS * 4)
         + XQNN_CHECKSUM_LEN
 }
@@ -378,19 +397,63 @@ fn compute_l2_fits_i32(
     true
 }
 
-/// Quantized HalfKA SCReLU NNUE weight set (`7560 -> L1x2 -> 8`, supporting `L1 in {256, 384, 512}`).
+/// Quantized `.xqnn` v2 deep head: 8-bucket `i8` L2 (`L1 -> 16`), Dual CReLU||SCReLU (`32`), L3 (`32 -> 1`).
+#[repr(C, align(64))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NnueV2Head {
+    pub l2_weights: [[[i8; MAX_L1_SIZE]; V2_L2_OUT]; NUM_OUTPUT_BUCKETS],
+    pub l2_bias: [[i32; V2_L2_OUT]; NUM_OUTPUT_BUCKETS],
+    pub l3_weights: [[i16; V2_L3_IN]; NUM_OUTPUT_BUCKETS],
+    pub l3_bias: [i32; NUM_OUTPUT_BUCKETS],
+}
+
+impl NnueV2Head {
+    /// Allocates a zero-initialized `.xqnn` v2 head on the heap.
+    pub fn zeroed_box() -> Box<Self> {
+        // Heap allocation keeps 65 KiB off the stack in debug builds while preserving 64-byte alignment.
+        Box::new(Self {
+            l2_weights: [[[0i8; MAX_L1_SIZE]; V2_L2_OUT]; NUM_OUTPUT_BUCKETS],
+            l2_bias: [[0i32; V2_L2_OUT]; NUM_OUTPUT_BUCKETS],
+            l3_weights: [[0i16; V2_L3_IN]; NUM_OUTPUT_BUCKETS],
+            l3_bias: [0i32; NUM_OUTPUT_BUCKETS],
+        })
+    }
+}
+
+/// Returns true when the current host CPU supports hardware `int8`/`u8` dot-product SIMD.
+#[inline]
+pub fn hardware_simd_dot_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Quantized HalfKA NNUE weight set supporting `.xqnn` v1 (`7560 -> L1x2 -> 8`)
+/// and `.xqnn` v2 (`7560 -> L1x2 (Pairwise) -> 16 (Dual CReLU||SCReLU) -> 8`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NnueWeights {
+    pub version: u32,
     pub l1_size: usize,
     pub qa: i32,
     pub qb: i32,
     pub eval_scale: i32,
     pub l2_fits_i32: bool,
+    pub has_simd_dot: bool,
     pub l1_bias: [i16; MAX_L1_SIZE],
     pub l1_weights: Box<[[i16; MAX_L1_SIZE]; NUM_FEATURES]>,
     pub l2_us: [[i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
     pub l2_them: [[i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
     pub l2_bias: [i32; NUM_OUTPUT_BUCKETS],
+    pub v2_head: Option<Box<NnueV2Head>>,
 }
 
 impl NnueWeights {
@@ -408,21 +471,90 @@ impl NnueWeights {
             "unsupported .xqnn l1_size {l1_size}, expected one of {SUPPORTED_L1_SIZES:?}"
         );
         Self {
+            version: XQNN_VERSION,
             l1_size,
             qa: QA,
             qb: QB,
             eval_scale: EVAL_SCALE,
             l2_fits_i32: true,
+            has_simd_dot: false,
             l1_bias: [0; MAX_L1_SIZE],
             l1_weights: Self::alloc_zero_l1_weights(),
             l2_us: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
             l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
             l2_bias: [0; NUM_OUTPUT_BUCKETS],
+            v2_head: None,
         }
     }
 
     pub fn new_zeroed() -> Self {
         Self::new_zeroed_with_l1(L1_SIZE)
+    }
+
+    /// Creates zero-initialized `.xqnn` v2 weights for `l1_size` (`384 | 512`).
+    pub fn new_zeroed_v2(l1_size: usize) -> Self {
+        assert!(
+            V2_L1_SIZES.contains(&l1_size),
+            "unsupported .xqnn v2 l1_size {l1_size}, expected one of {V2_L1_SIZES:?}"
+        );
+        Self {
+            version: XQNN_VERSION_V2,
+            l1_size,
+            qa: QA,
+            qb: QB,
+            eval_scale: EVAL_SCALE,
+            l2_fits_i32: true,
+            has_simd_dot: hardware_simd_dot_supported(),
+            l1_bias: [0; MAX_L1_SIZE],
+            l1_weights: Self::alloc_zero_l1_weights(),
+            l2_us: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
+            l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
+            l2_bias: [0; NUM_OUTPUT_BUCKETS],
+            v2_head: Some(NnueV2Head::zeroed_box()),
+        }
+    }
+
+    /// Deterministic non-zero `.xqnn` v2 weight table across all buckets for `l1_size` (`384 | 512`).
+    pub fn new_deterministic_test_v2(l1_size: usize) -> Self {
+        let mut w = Self::new_zeroed_v2(l1_size);
+        let mut seed = 0x5851_4e4e_7634_0002u64 ^ (l1_size as u64);
+        let mut next_i32 = |bound: i32| -> i32 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let span = (bound * 2 + 1) as u64;
+            (z % span) as i32 - bound
+        };
+
+        for b in &mut w.l1_bias[..l1_size] {
+            *b = (48 + next_i32(40)) as i16;
+        }
+        for row in w.l1_weights.iter_mut() {
+            for cell in &mut row[..l1_size] {
+                *cell = next_i32(96) as i16;
+            }
+        }
+        let head = w.v2_head.as_mut().expect("v2_head");
+        for ob in 0..NUM_OUTPUT_BUCKETS {
+            for j in 0..V2_L2_OUT {
+                for cell in &mut head.l2_weights[ob][j][..l1_size] {
+                    *cell = next_i32(64) as i8;
+                }
+                // Spread biases so CReLU spans {0, interior 1..=126, saturated 127}.
+                head.l2_bias[ob][j] = next_i32(5_500) + 1_200;
+            }
+            if ob % 2 == 1 {
+                // Ensure both negative and positive i64 >> 6 signed passthrough paths are tested.
+                head.l2_bias[ob][V2_L2_OUT - 1] = -3_700 + (ob as i32) * 311;
+            }
+            for m in 0..V2_L3_IN {
+                head.l3_weights[ob][m] = next_i32(128) as i16;
+            }
+            head.l3_bias[ob] = next_i32(4_000) + (ob as i32) * 19;
+        }
+        w
     }
 
     /// Deterministic non-zero weight table across all 6 king buckets and 8 output buckets for `l1_size`.
@@ -480,6 +612,33 @@ impl NnueWeights {
             Color::Black => (&acc.v[1], &acc.v[0]),
         };
         let ob = output_bucket_from_pieces(piece_count);
+        if let Some(head) = self.v2_head.as_deref() {
+            return match self.l1_size {
+                384 => forward_v2_n::<384>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                512 => forward_v2_n::<512>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                other => panic!("unsupported .xqnn v2 l1_size: {other}"),
+            };
+        }
         match self.l1_size {
             256 => forward_l2_screlu_n::<256>(
                 us_acc,
@@ -525,12 +684,18 @@ impl NnueWeights {
         self.evaluate_accumulator(&acc, pos.side, pos.occ.count() as usize)
     }
 
-    /// Serializes the quantized network into `.xqnn` v1 (`L1 in {256, 384, 512}`) with FNV-1a checksum.
+    /// Serializes the quantized network into `.xqnn` v1 or `.xqnn` v2 with FNV-1a checksum.
     pub fn to_bytes(&self) -> Vec<u8> {
         let l1 = self.l1_size;
-        let mut buf = Vec::with_capacity(xqnn_v1_file_len(l1));
+        let is_v2 = self.version == XQNN_VERSION_V2;
+        let cap = if is_v2 {
+            xqnn_v2_file_len(l1)
+        } else {
+            xqnn_v1_file_len(l1)
+        };
+        let mut buf = Vec::with_capacity(cap);
         buf.extend_from_slice(XQNN_MAGIC);
-        buf.extend_from_slice(&XQNN_VERSION.to_le_bytes());
+        buf.extend_from_slice(&self.version.to_le_bytes());
         buf.extend_from_slice(&(NUM_BUCKETS as u32).to_le_bytes());
         buf.extend_from_slice(&(NUM_FEATURES as u32).to_le_bytes());
         buf.extend_from_slice(&(l1 as u32).to_le_bytes());
@@ -547,18 +712,45 @@ impl NnueWeights {
                 buf.extend_from_slice(&w.to_le_bytes());
             }
         }
-        for row in &self.l2_us {
-            for &w in &row[..l1] {
-                buf.extend_from_slice(&w.to_le_bytes());
+        if is_v2 {
+            let head = self
+                .v2_head
+                .as_ref()
+                .expect("v2 NnueWeights must carry v2_head");
+            for ob_rows in &head.l2_weights {
+                for row in ob_rows {
+                    for &w in &row[..l1] {
+                        buf.push(w as u8);
+                    }
+                }
             }
-        }
-        for row in &self.l2_them {
-            for &w in &row[..l1] {
-                buf.extend_from_slice(&w.to_le_bytes());
+            for ob_bias in &head.l2_bias {
+                for &b in ob_bias {
+                    buf.extend_from_slice(&b.to_le_bytes());
+                }
             }
-        }
-        for &b in &self.l2_bias {
-            buf.extend_from_slice(&b.to_le_bytes());
+            for ob_l3 in &head.l3_weights {
+                for &w in ob_l3 {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            for &b in &head.l3_bias {
+                buf.extend_from_slice(&b.to_le_bytes());
+            }
+        } else {
+            for row in &self.l2_us {
+                for &w in &row[..l1] {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            for row in &self.l2_them {
+                for &w in &row[..l1] {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            for &b in &self.l2_bias {
+                buf.extend_from_slice(&b.to_le_bytes());
+            }
         }
 
         let checksum = fnv1a_64(&buf);
@@ -566,7 +758,7 @@ impl NnueWeights {
         buf
     }
 
-    /// Deserializes and checksum-verifies `.xqnn` v1 binary weight buffers (`L1 in {256, 384, 512}`).
+    /// Deserializes and checksum-verifies `.xqnn` v1 or v2 binary weight buffers.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < XQNN_HEADER_LEN + XQNN_CHECKSUM_LEN {
             return Err(format!(
@@ -600,70 +792,147 @@ impl NnueWeights {
         let qb = read_u32(28) as i32;
         let eval_scale = read_u32(32) as i32;
 
-        if ver != XQNN_VERSION
-            || buckets != NUM_BUCKETS
-            || nf != NUM_FEATURES
-            || !SUPPORTED_L1_SIZES.contains(&l1)
-            || out_buckets != NUM_OUTPUT_BUCKETS
-            || !(1..=255).contains(&qa)
-            || !(1..=1024).contains(&qb)
-            || !(1..=4000).contains(&eval_scale)
-        {
-            return Err(format!(
-                "incompatible .xqnn v1 architecture: v={ver} buckets={buckets} features={nf} l1={l1} out={out_buckets} qa={qa} qb={qb} scale={eval_scale}"
-            ));
-        }
-        let expected_len = xqnn_v1_file_len(l1);
-        if bytes.len() != expected_len {
-            return Err(format!(
-                "invalid .xqnn size for l1={l1}: expected {expected_len} (v1) bytes, got {}",
-                bytes.len()
-            ));
-        }
+        if ver == XQNN_VERSION {
+            if buckets != NUM_BUCKETS
+                || nf != NUM_FEATURES
+                || !SUPPORTED_L1_SIZES.contains(&l1)
+                || out_buckets != NUM_OUTPUT_BUCKETS
+                || !(1..=255).contains(&qa)
+                || !(1..=1024).contains(&qb)
+                || !(1..=4000).contains(&eval_scale)
+            {
+                return Err(format!(
+                    "incompatible .xqnn v1 architecture: v={ver} buckets={buckets} features={nf} l1={l1} out={out_buckets} qa={qa} qb={qb} scale={eval_scale}"
+                ));
+            }
+            let expected_len = xqnn_v1_file_len(l1);
+            if bytes.len() != expected_len {
+                return Err(format!(
+                    "invalid .xqnn size for l1={l1}: expected {expected_len} (v1) bytes, got {}",
+                    bytes.len()
+                ));
+            }
 
-        let mut offset = XQNN_HEADER_LEN;
-        let mut l1_bias = [0i16; MAX_L1_SIZE];
-        for dst in &mut l1_bias[..l1] {
-            *dst = read_i16_at(bytes, &mut offset);
-        }
-        let mut l1_weights = Self::alloc_zero_l1_weights();
-        for row in l1_weights.iter_mut() {
-            for dst in &mut row[..l1] {
+            let mut offset = XQNN_HEADER_LEN;
+            let mut l1_bias = [0i16; MAX_L1_SIZE];
+            for dst in &mut l1_bias[..l1] {
                 *dst = read_i16_at(bytes, &mut offset);
             }
-        }
+            let mut l1_weights = Self::alloc_zero_l1_weights();
+            for row in l1_weights.iter_mut() {
+                for dst in &mut row[..l1] {
+                    *dst = read_i16_at(bytes, &mut offset);
+                }
+            }
 
-        let mut l2_us = [[0i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS];
-        for row in &mut l2_us {
-            for dst in &mut row[..l1] {
+            let mut l2_us = [[0i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS];
+            for row in &mut l2_us {
+                for dst in &mut row[..l1] {
+                    *dst = read_i16_at(bytes, &mut offset);
+                }
+            }
+            let mut l2_them = [[0i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS];
+            for row in &mut l2_them {
+                for dst in &mut row[..l1] {
+                    *dst = read_i16_at(bytes, &mut offset);
+                }
+            }
+            let mut l2_bias = [0i32; NUM_OUTPUT_BUCKETS];
+            for dst in &mut l2_bias {
+                *dst = read_i32_at(bytes, &mut offset);
+            }
+
+            let l2_fits_i32 = compute_l2_fits_i32(l1, qa, &l2_us, &l2_them);
+
+            Ok(Self {
+                version: XQNN_VERSION,
+                l1_size: l1,
+                qa,
+                qb,
+                eval_scale,
+                l2_fits_i32,
+                has_simd_dot: false,
+                l1_bias,
+                l1_weights,
+                l2_us,
+                l2_them,
+                l2_bias,
+                v2_head: None,
+            })
+        } else if ver == XQNN_VERSION_V2 {
+            if buckets != NUM_BUCKETS
+                || nf != NUM_FEATURES
+                || !V2_L1_SIZES.contains(&l1)
+                || out_buckets != NUM_OUTPUT_BUCKETS
+                || qa != QA
+                || qb != QB
+                || !(1..=4000).contains(&eval_scale)
+            {
+                return Err(format!(
+                    "incompatible .xqnn v2 architecture: v={ver} buckets={buckets} features={nf} l1={l1} out={out_buckets} qa={qa} qb={qb} scale={eval_scale}"
+                ));
+            }
+            let expected_len = xqnn_v2_file_len(l1);
+            if bytes.len() != expected_len {
+                return Err(format!(
+                    "invalid .xqnn size for l1={l1}: expected {expected_len} (v2) bytes, got {}",
+                    bytes.len()
+                ));
+            }
+
+            let mut offset = XQNN_HEADER_LEN;
+            let mut l1_bias = [0i16; MAX_L1_SIZE];
+            for dst in &mut l1_bias[..l1] {
                 *dst = read_i16_at(bytes, &mut offset);
             }
-        }
-        let mut l2_them = [[0i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS];
-        for row in &mut l2_them {
-            for dst in &mut row[..l1] {
-                *dst = read_i16_at(bytes, &mut offset);
+            let mut l1_weights = Self::alloc_zero_l1_weights();
+            for row in l1_weights.iter_mut() {
+                for dst in &mut row[..l1] {
+                    *dst = read_i16_at(bytes, &mut offset);
+                }
             }
-        }
-        let mut l2_bias = [0i32; NUM_OUTPUT_BUCKETS];
-        for dst in &mut l2_bias {
-            *dst = read_i32_at(bytes, &mut offset);
-        }
 
-        let l2_fits_i32 = compute_l2_fits_i32(l1, qa, &l2_us, &l2_them);
+            let mut head = NnueV2Head::zeroed_box();
+            for ob_rows in &mut head.l2_weights {
+                for row in ob_rows {
+                    for dst in &mut row[..l1] {
+                        *dst = bytes[offset] as i8;
+                        offset += 1;
+                    }
+                }
+            }
+            for ob_bias in &mut head.l2_bias {
+                for dst in ob_bias {
+                    *dst = read_i32_at(bytes, &mut offset);
+                }
+            }
+            for ob_l3 in &mut head.l3_weights {
+                for dst in ob_l3 {
+                    *dst = read_i16_at(bytes, &mut offset);
+                }
+            }
+            for dst in &mut head.l3_bias {
+                *dst = read_i32_at(bytes, &mut offset);
+            }
 
-        Ok(Self {
-            l1_size: l1,
-            qa,
-            qb,
-            eval_scale,
-            l2_fits_i32,
-            l1_bias,
-            l1_weights,
-            l2_us,
-            l2_them,
-            l2_bias,
-        })
+            Ok(Self {
+                version: XQNN_VERSION_V2,
+                l1_size: l1,
+                qa,
+                qb,
+                eval_scale,
+                l2_fits_i32: true,
+                has_simd_dot: hardware_simd_dot_supported(),
+                l1_bias,
+                l1_weights,
+                l2_us: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
+                l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
+                l2_bias: [0; NUM_OUTPUT_BUCKETS],
+                v2_head: Some(head),
+            })
+        } else {
+            Err(format!("unsupported .xqnn version: {ver}"))
+        }
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
@@ -1234,6 +1503,444 @@ pub fn forward_l2_screlu_n<const N: usize>(
         let _ = fits_i32;
         forward_l2_screlu_scalar_n::<N>(
             us_acc, them_acc, l2_us, l2_them, l2_bias, qa, qb, eval_scale,
+        )
+    }
+}
+
+/// Scalar reference `.xqnn` v2 forward pass (`Pairwise Clamp-Mul >> 9 -> L2 i8 dot -> >> 6 -> CReLU||SCReLU >> 7 -> L3 / 8128`).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_v2_scalar_n<const N: usize>(
+    us_acc: &[i16; MAX_L1_SIZE],
+    them_acc: &[i16; MAX_L1_SIZE],
+    l2_weights: &[[i8; MAX_L1_SIZE]; V2_L2_OUT],
+    l2_bias: &[i32; V2_L2_OUT],
+    l3_weights: &[i16; V2_L3_IN],
+    l3_bias: i32,
+    qa: i32,
+    eval_scale: i32,
+) -> i32 {
+    let half = N / 2;
+    let mut pw = [0i8; MAX_L1_SIZE];
+    for i in 0..half {
+        let ua = (us_acc[i] as i32).clamp(0, qa);
+        let ub = (us_acc[half + i] as i32).clamp(0, qa);
+        pw[i] = ((ua * ub) >> 9) as i8;
+
+        let ta = (them_acc[i] as i32).clamp(0, qa);
+        let tb = (them_acc[half + i] as i32).clamp(0, qa);
+        pw[half + i] = ((ta * tb) >> 9) as i8;
+    }
+
+    let mut l3_sum = l3_bias as i64;
+    for j in 0..V2_L2_OUT {
+        let mut dot = l2_bias[j];
+        let row = &l2_weights[j];
+        for (&p, &w) in pw[..N].iter().zip(row[..N].iter()) {
+            dot += (p as i32) * (w as i32);
+        }
+        let c = (dot >> 6).clamp(0, V2_PW_SCALE);
+        l3_sum += (c as i64) * (l3_weights[j] as i64);
+        if j + 1 < V2_L2_OUT {
+            let s = (c * c) >> 7;
+            l3_sum += (s as i64) * (l3_weights[V2_L2_OUT + j] as i64);
+        } else {
+            l3_sum += ((dot as i64) * (l3_weights[V2_L2_OUT + j] as i64)) >> 6;
+        }
+    }
+
+    ((l3_sum * (eval_scale as i64)) / (V2_OUT_SCALE as i64)) as i32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn compress_pairwise_neon<const N: usize>(
+    us_acc: &[i16; MAX_L1_SIZE],
+    them_acc: &[i16; MAX_L1_SIZE],
+    pw: &mut [i8; MAX_L1_SIZE],
+    qa: i32,
+) {
+    use std::arch::aarch64::{
+        int16x8_t, vcombine_s8, vdupq_n_s16, vld1q_s16, vmaxq_s16, vminq_s16, vqdmulhq_s16,
+        vqmovn_s16, vshlq_n_s16, vst1q_s8,
+    };
+    let half = N / 2;
+    let zero = vdupq_n_s16(0);
+    let qa_v = vdupq_n_s16(qa as i16);
+
+    #[inline(always)]
+    unsafe fn pack_half(
+        src: *const i16,
+        half: usize,
+        dst: *mut i8,
+        zero: int16x8_t,
+        qa_v: int16x8_t,
+    ) {
+        let mut i = 0;
+        while i < half {
+            let a0 = vminq_s16(vmaxq_s16(vld1q_s16(src.add(i)), zero), qa_v);
+            let b0 = vminq_s16(vmaxq_s16(vld1q_s16(src.add(half + i)), zero), qa_v);
+            // 2 * (a0 << 6) * b0 >> 16 == (a0 * b0) >> 9 without u16 widening or overflow.
+            let p0 = vqdmulhq_s16(vshlq_n_s16::<6>(a0), b0);
+
+            let a1 = vminq_s16(vmaxq_s16(vld1q_s16(src.add(i + 8)), zero), qa_v);
+            let b1 = vminq_s16(vmaxq_s16(vld1q_s16(src.add(half + i + 8)), zero), qa_v);
+            let p1 = vqdmulhq_s16(vshlq_n_s16::<6>(a1), b1);
+
+            vst1q_s8(dst.add(i), vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1)));
+            i += 16;
+        }
+    }
+
+    pack_half(us_acc.as_ptr(), half, pw.as_mut_ptr(), zero, qa_v);
+    pack_half(
+        them_acc.as_ptr(),
+        half,
+        pw.as_mut_ptr().add(half),
+        zero,
+        qa_v,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_v2_aarch64_dotprod_n<const N: usize>(
+    us_acc: &[i16; MAX_L1_SIZE],
+    them_acc: &[i16; MAX_L1_SIZE],
+    l2_weights: &[[i8; MAX_L1_SIZE]; V2_L2_OUT],
+    l2_bias: &[i32; V2_L2_OUT],
+    l3_weights: &[i16; V2_L3_IN],
+    l3_bias: i32,
+    qa: i32,
+    eval_scale: i32,
+) -> i32 {
+    use std::arch::aarch64::{
+        vaddq_s32, vdotq_s32, vdupq_n_s32, vgetq_lane_s32, vld1_s16, vld1q_s32, vld1q_s8,
+        vmaxq_s32, vminq_s32, vmlaq_s32, vmovl_s16, vmulq_s32, vpaddq_s32, vsetq_lane_s32,
+        vshrq_n_s32, vst1q_s32,
+    };
+
+    let mut pw = [0i8; MAX_L1_SIZE];
+    compress_pairwise_neon::<N>(us_acc, them_acc, &mut pw, qa);
+
+    let zero32 = vdupq_n_s32(0);
+    let max_c32 = vdupq_n_s32(V2_PW_SCALE);
+    let mut crelu_acc = vdupq_n_s32(0);
+    let mut screlu_acc = vdupq_n_s32(0);
+    let mut passthrough_b15 = 0i32;
+
+    let mut j = 0;
+    while j < V2_L2_OUT {
+        let mut s0 = vdupq_n_s32(0);
+        let mut s1 = vdupq_n_s32(0);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
+
+        let w0 = l2_weights[j].as_ptr();
+        let w1 = l2_weights[j + 1].as_ptr();
+        let w2 = l2_weights[j + 2].as_ptr();
+        let w3 = l2_weights[j + 3].as_ptr();
+        let p_ptr = pw.as_ptr();
+
+        let mut k = 0;
+        while k < N {
+            let p = vld1q_s8(p_ptr.add(k));
+            s0 = vdotq_s32(s0, p, vld1q_s8(w0.add(k)));
+            s1 = vdotq_s32(s1, p, vld1q_s8(w1.add(k)));
+            s2 = vdotq_s32(s2, p, vld1q_s8(w2.add(k)));
+            s3 = vdotq_s32(s3, p, vld1q_s8(w3.add(k)));
+            k += 16;
+        }
+
+        let dots = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+        let biased = vaddq_s32(dots, vld1q_s32(l2_bias.as_ptr().add(j)));
+        let c = vminq_s32(vmaxq_s32(vshrq_n_s32::<6>(biased), zero32), max_c32);
+        let mut s = vshrq_n_s32::<7>(vmulq_s32(c, c));
+        if j == 12 {
+            passthrough_b15 = vgetq_lane_s32::<3>(biased);
+            s = vsetq_lane_s32::<3>(0, s);
+        }
+
+        let w3_c = vmovl_s16(vld1_s16(l3_weights.as_ptr().add(j)));
+        let w3_s = vmovl_s16(vld1_s16(l3_weights.as_ptr().add(V2_L2_OUT + j)));
+        crelu_acc = vmlaq_s32(crelu_acc, c, w3_c);
+        screlu_acc = vmlaq_s32(screlu_acc, s, w3_s);
+        j += 4;
+    }
+
+    let mut lanes = [0i32; 4];
+    vst1q_s32(lanes.as_mut_ptr(), vaddq_s32(crelu_acc, screlu_acc));
+    let passthrough_term = ((passthrough_b15 as i64) * (l3_weights[V2_L3_IN - 1] as i64)) >> 6;
+    let l3_sum = (l3_bias as i64)
+        + (lanes[0] as i64)
+        + (lanes[1] as i64)
+        + (lanes[2] as i64)
+        + (lanes[3] as i64)
+        + passthrough_term;
+    ((l3_sum * (eval_scale as i64)) / (V2_OUT_SCALE as i64)) as i32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_v2_aarch64_neon_n<const N: usize>(
+    us_acc: &[i16; MAX_L1_SIZE],
+    them_acc: &[i16; MAX_L1_SIZE],
+    l2_weights: &[[i8; MAX_L1_SIZE]; V2_L2_OUT],
+    l2_bias: &[i32; V2_L2_OUT],
+    l3_weights: &[i16; V2_L3_IN],
+    l3_bias: i32,
+    qa: i32,
+    eval_scale: i32,
+) -> i32 {
+    use std::arch::aarch64::{
+        vaddq_s32, vdupq_n_s32, vget_high_s8, vget_low_s8, vgetq_lane_s32, vld1_s16, vld1q_s32,
+        vld1q_s8, vmaxq_s32, vminq_s32, vmlaq_s32, vmovl_s16, vmull_s8, vmulq_s32, vpadalq_s16,
+        vpaddq_s32, vsetq_lane_s32, vshrq_n_s32, vst1q_s32,
+    };
+
+    let mut pw = [0i8; MAX_L1_SIZE];
+    compress_pairwise_neon::<N>(us_acc, them_acc, &mut pw, qa);
+
+    let zero32 = vdupq_n_s32(0);
+    let max_c32 = vdupq_n_s32(V2_PW_SCALE);
+    let mut crelu_acc = vdupq_n_s32(0);
+    let mut screlu_acc = vdupq_n_s32(0);
+    let mut passthrough_b15 = 0i32;
+
+    let mut j = 0;
+    while j < V2_L2_OUT {
+        let mut s0 = vdupq_n_s32(0);
+        let mut s1 = vdupq_n_s32(0);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
+
+        let w0 = l2_weights[j].as_ptr();
+        let w1 = l2_weights[j + 1].as_ptr();
+        let w2 = l2_weights[j + 2].as_ptr();
+        let w3 = l2_weights[j + 3].as_ptr();
+        let p_ptr = pw.as_ptr();
+
+        let mut k = 0;
+        while k < N {
+            let p = vld1q_s8(p_ptr.add(k));
+            let pl = vget_low_s8(p);
+            let ph = vget_high_s8(p);
+            for (acc, wp) in [(&mut s0, w0), (&mut s1, w1), (&mut s2, w2), (&mut s3, w3)] {
+                let w = vld1q_s8(wp.add(k));
+                *acc = vpadalq_s16(*acc, vmull_s8(pl, vget_low_s8(w)));
+                *acc = vpadalq_s16(*acc, vmull_s8(ph, vget_high_s8(w)));
+            }
+            k += 16;
+        }
+
+        let dots = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+        let biased = vaddq_s32(dots, vld1q_s32(l2_bias.as_ptr().add(j)));
+        let c = vminq_s32(vmaxq_s32(vshrq_n_s32::<6>(biased), zero32), max_c32);
+        let mut s = vshrq_n_s32::<7>(vmulq_s32(c, c));
+        if j == 12 {
+            passthrough_b15 = vgetq_lane_s32::<3>(biased);
+            s = vsetq_lane_s32::<3>(0, s);
+        }
+
+        let w3_c = vmovl_s16(vld1_s16(l3_weights.as_ptr().add(j)));
+        let w3_s = vmovl_s16(vld1_s16(l3_weights.as_ptr().add(V2_L2_OUT + j)));
+        crelu_acc = vmlaq_s32(crelu_acc, c, w3_c);
+        screlu_acc = vmlaq_s32(screlu_acc, s, w3_s);
+        j += 4;
+    }
+
+    let mut lanes = [0i32; 4];
+    vst1q_s32(lanes.as_mut_ptr(), vaddq_s32(crelu_acc, screlu_acc));
+    let passthrough_term = ((passthrough_b15 as i64) * (l3_weights[V2_L3_IN - 1] as i64)) >> 6;
+    let l3_sum = (l3_bias as i64)
+        + (lanes[0] as i64)
+        + (lanes[1] as i64)
+        + (lanes[2] as i64)
+        + (lanes[3] as i64)
+        + passthrough_term;
+    ((l3_sum * (eval_scale as i64)) / (V2_OUT_SCALE as i64)) as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_v2_avx2_n<const N: usize>(
+    us_acc: &[i16; MAX_L1_SIZE],
+    them_acc: &[i16; MAX_L1_SIZE],
+    l2_weights: &[[i8; MAX_L1_SIZE]; V2_L2_OUT],
+    l2_bias: &[i32; V2_L2_OUT],
+    l3_weights: &[i16; V2_L3_IN],
+    l3_bias: i32,
+    qa: i32,
+    eval_scale: i32,
+) -> i32 {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        _mm256_max_epi16, _mm256_min_epi16, _mm256_mulhi_epu16, _mm256_packus_epi16,
+        _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_slli_epi16,
+        _mm256_storeu_si256, _mm_add_epi32, _mm_storeu_si128,
+    };
+
+    let half = N / 2;
+    let mut pw = [0u8; MAX_L1_SIZE];
+    let zero16 = _mm256_setzero_si256();
+    let qa_v = _mm256_set1_epi16(qa as i16);
+
+    #[inline(always)]
+    unsafe fn pack_half_avx2(
+        src: *const i16,
+        half: usize,
+        dst: *mut u8,
+        zero16: __m256i,
+        qa_v: __m256i,
+    ) {
+        let mut i = 0;
+        while i < half {
+            let a0 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(src.add(i).cast::<__m256i>()), zero16),
+                qa_v,
+            );
+            let b0 = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(src.add(half + i).cast::<__m256i>()),
+                    zero16,
+                ),
+                qa_v,
+            );
+            let p0 = _mm256_mulhi_epu16(_mm256_slli_epi16::<7>(a0), b0);
+
+            let a1 = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(src.add(i + 16).cast::<__m256i>()),
+                    zero16,
+                ),
+                qa_v,
+            );
+            let b1 = _mm256_min_epi16(
+                _mm256_max_epi16(
+                    _mm256_loadu_si256(src.add(half + i + 16).cast::<__m256i>()),
+                    zero16,
+                ),
+                qa_v,
+            );
+            let p1 = _mm256_mulhi_epu16(_mm256_slli_epi16::<7>(a1), b1);
+
+            // Reorder 128-bit lane-interleaved packus output into strictly linear byte order.
+            let packed = _mm256_packus_epi16(p0, p1);
+            let linear = _mm256_permute4x64_epi64::<0xD8>(packed);
+            _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), linear);
+            i += 32;
+        }
+    }
+
+    pack_half_avx2(us_acc.as_ptr(), half, pw.as_mut_ptr(), zero16, qa_v);
+    pack_half_avx2(
+        them_acc.as_ptr(),
+        half,
+        pw.as_mut_ptr().add(half),
+        zero16,
+        qa_v,
+    );
+
+    let ones16 = _mm256_set1_epi16(1);
+    let mut l3_sum = l3_bias as i64;
+    let mut j = 0;
+    while j < V2_L2_OUT {
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut s2 = _mm256_setzero_si256();
+        let mut s3 = _mm256_setzero_si256();
+
+        let w0 = l2_weights[j].as_ptr();
+        let w1 = l2_weights[j + 1].as_ptr();
+        let w2 = l2_weights[j + 2].as_ptr();
+        let w3 = l2_weights[j + 3].as_ptr();
+        let p_ptr = pw.as_ptr();
+
+        let mut k = 0;
+        while k < N {
+            let p = _mm256_loadu_si256(p_ptr.add(k).cast::<__m256i>());
+            let m0 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w0.add(k).cast::<__m256i>()));
+            let m1 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w1.add(k).cast::<__m256i>()));
+            let m2 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w2.add(k).cast::<__m256i>()));
+            let m3 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w3.add(k).cast::<__m256i>()));
+
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(m0, ones16));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(m1, ones16));
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(m2, ones16));
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(m3, ones16));
+            k += 32;
+        }
+
+        let h01 = _mm256_hadd_epi32(s0, s1);
+        let h23 = _mm256_hadd_epi32(s2, s3);
+        let h = _mm256_hadd_epi32(h01, h23);
+        let dots_vec = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+        let mut dots = [0i32; 4];
+        _mm_storeu_si128(dots.as_mut_ptr().cast::<__m128i>(), dots_vec);
+        for m in 0..4 {
+            let idx = j + m;
+            let dot = dots[m] + l2_bias[idx];
+            let c = (dot >> 6).clamp(0, V2_PW_SCALE);
+            l3_sum += (c as i64) * (l3_weights[idx] as i64);
+            if idx + 1 < V2_L2_OUT {
+                let s = (c * c) >> 7;
+                l3_sum += (s as i64) * (l3_weights[V2_L2_OUT + idx] as i64);
+            } else {
+                l3_sum += ((dot as i64) * (l3_weights[V2_L2_OUT + idx] as i64)) >> 6;
+            }
+        }
+        j += 4;
+    }
+
+    ((l3_sum * (eval_scale as i64)) / (V2_OUT_SCALE as i64)) as i32
+}
+
+/// Hardware-accelerated `.xqnn` v2 forward pass (`aarch64` SDOT / NEON, `x86_64` AVX2, scalar fallback).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn forward_v2_n<const N: usize>(
+    us_acc: &[i16; MAX_L1_SIZE],
+    them_acc: &[i16; MAX_L1_SIZE],
+    l2_weights: &[[i8; MAX_L1_SIZE]; V2_L2_OUT],
+    l2_bias: &[i32; V2_L2_OUT],
+    l3_weights: &[i16; V2_L3_IN],
+    l3_bias: i32,
+    qa: i32,
+    eval_scale: i32,
+    use_simd_dot: bool,
+) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if use_simd_dot {
+            return unsafe {
+                forward_v2_aarch64_dotprod_n::<N>(
+                    us_acc, them_acc, l2_weights, l2_bias, l3_weights, l3_bias, qa, eval_scale,
+                )
+            };
+        }
+        unsafe {
+            forward_v2_aarch64_neon_n::<N>(
+                us_acc, them_acc, l2_weights, l2_bias, l3_weights, l3_bias, qa, eval_scale,
+            )
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_simd_dot {
+            return unsafe {
+                forward_v2_avx2_n::<N>(
+                    us_acc, them_acc, l2_weights, l2_bias, l3_weights, l3_bias, qa, eval_scale,
+                )
+            };
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = use_simd_dot;
+        forward_v2_scalar_n::<N>(
+            us_acc, them_acc, l2_weights, l2_bias, l3_weights, l3_bias, qa, eval_scale,
         )
     }
 }
@@ -1863,5 +2570,97 @@ mod tests {
         let mut acc512 = NnueAccumulator::zeroed();
         acc512.refresh(&pos, &w512);
         verify_width::<512>(&w512, &acc512);
+    }
+
+    #[test]
+    fn xqnn_v2_simd_sdot_avx2_matches_scalar_all_buckets() {
+        fn verify_v2_width<const N: usize>(l1: usize) {
+            let w = NnueWeights::new_deterministic_test_v2(l1);
+            assert_eq!(w.version, XQNN_VERSION_V2);
+            assert_eq!(w.l1_size, l1);
+
+            let bytes = w.to_bytes();
+            assert_eq!(bytes.len(), xqnn_v2_file_len(l1));
+            let loaded = NnueWeights::from_bytes(&bytes).expect("valid .xqnn v2 roundtrip");
+            assert_eq!(loaded, w);
+
+            // Corrupt checksum and truncated/mismatched length must fail cleanly
+            let mut bad_sum = bytes.clone();
+            bad_sum[XQNN_HEADER_LEN] ^= 0xff;
+            assert!(NnueWeights::from_bytes(&bad_sum).is_err());
+            let truncated = &bytes[..bytes.len() - 32];
+            assert!(NnueWeights::from_bytes(truncated).is_err());
+
+            verify_incremental_and_finny_for_weights(&loaded);
+
+            let head = loaded.v2_head.as_deref().expect("v2_head");
+            // Test deterministic extreme/edge + startpos accumulators across all 8 output buckets.
+            let pos = Position::startpos();
+            let mut acc_pos = NnueAccumulator::zeroed();
+            acc_pos.refresh(&pos, &loaded);
+
+            let mut acc_edge = NnueAccumulator::zeroed();
+            for i in 0..N {
+                acc_edge.v[0][i] = match i % 5 {
+                    0 => 0,
+                    1 => 255,
+                    2 => -50,
+                    3 => 340,
+                    _ => ((i as i16 * 37) % 270) - 20,
+                };
+                acc_edge.v[1][i] = match i % 4 {
+                    0 => 255,
+                    1 => 255,
+                    2 => -120,
+                    _ => ((i as i16 * 53) % 260) - 5,
+                };
+            }
+
+            for ob in 0..NUM_OUTPUT_BUCKETS {
+                for acc in [&acc_pos, &acc_edge] {
+                    let exp = forward_v2_scalar_n::<N>(
+                        &acc.v[0],
+                        &acc.v[1],
+                        &head.l2_weights[ob],
+                        &head.l2_bias[ob],
+                        &head.l3_weights[ob],
+                        head.l3_bias[ob],
+                        loaded.qa,
+                        loaded.eval_scale,
+                    );
+                    let got_dispatch = forward_v2_n::<N>(
+                        &acc.v[0],
+                        &acc.v[1],
+                        &head.l2_weights[ob],
+                        &head.l2_bias[ob],
+                        &head.l3_weights[ob],
+                        head.l3_bias[ob],
+                        loaded.qa,
+                        loaded.eval_scale,
+                        loaded.has_simd_dot,
+                    );
+                    assert_eq!(got_dispatch, exp, "v2 SIMD dispatch mismatch N={N} ob={ob}");
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let got_neon = unsafe {
+                            forward_v2_aarch64_neon_n::<N>(
+                                &acc.v[0],
+                                &acc.v[1],
+                                &head.l2_weights[ob],
+                                &head.l2_bias[ob],
+                                &head.l3_weights[ob],
+                                head.l3_bias[ob],
+                                loaded.qa,
+                                loaded.eval_scale,
+                            )
+                        };
+                        assert_eq!(got_neon, exp, "v2 baseline NEON mismatch N={N} ob={ob}");
+                    }
+                }
+            }
+        }
+
+        verify_v2_width::<384>(384);
+        verify_v2_width::<512>(512);
     }
 }
