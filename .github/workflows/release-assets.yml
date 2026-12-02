@@ -1,114 +1,233 @@
-name: release-assets
+name: Release Assets
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build assets for (e.g. v3.1.0)"
+        description: 'Existing release tag to attach assets to (e.g. v5.1.0)'
         required: true
 
+permissions:
+  contents: write
+
 jobs:
-  desktop:
-    strategy:
-      matrix:
-        include:
-          - os: macos-14 # Apple Silicon
-            target: aarch64-apple-darwin
-          - os: macos-13 # Intel
-            target: x86_64-apple-darwin
-          - os: windows-latest # x64
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - run: cargo build --release
-
-      - name: Package binary
-        shell: bash
-        run: |
-          name="xiangqix-engine-${{ inputs.tag }}-${{ matrix.target }}"
-          mkdir -p dist
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/release/xiangqix-engine.exe "dist/${name}.exe"
-          else
-            cp target/release/xiangqix-engine "dist/${name}"
-          fi
-
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber
-
-  android:
+  build-desktop-linux:
+    name: Build Linux (${{ matrix.variant }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - target: aarch64-linux-android
-            clang: aarch64-linux-android24-clang
-          - target: armv7-linux-androideabi
-            clang: armv7a-linux-androideabi24-clang
+          - variant: x86_64-baseline
+            rustflags: ""
+            pgo: true
+            asset: xiangqix-engine-linux-x86_64.tar.gz
+          - variant: x86_64-avx2-pgo
+            rustflags: "-C target-cpu=x86-64-v3"
+            pgo: true
+            asset: xiangqix-engine-linux-x86_64-avx2.tar.gz
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          ref: ${{ inputs.tag }}
+          components: llvm-tools-preview
+      - name: Build with LLVM PGO
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_PROFDATA="$(find "$(rustc --print sysroot)" -name llvm-profdata -type f | head -n 1)"
+          test -x "$LLVM_PROFDATA"
+          PGO_DIR="$(pwd)/target/pgo-data"
+          rm -rf "$PGO_DIR" && mkdir -p "$PGO_DIR"
 
+          RUSTFLAGS="${{ matrix.rustflags }} -Cprofile-generate=$PGO_DIR" \
+            cargo build --release --bin xiangqix-engine
+          ./target/release/xiangqix-engine bench 7 1
+          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR"
+
+          RUSTFLAGS="${{ matrix.rustflags }} -Cprofile-use=$PGO_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function=false" \
+            cargo build --release --lib --bin xiangqix-engine
+
+          mkdir -p dist/pkg/include
+          cp target/release/xiangqix-engine dist/pkg/
+          cp target/release/libxiangqix_engine.a dist/pkg/
+          cp target/release/libxiangqix_engine.so dist/pkg/
+          cp include/xiangqix_engine.h dist/pkg/include/
+          tar -C dist/pkg -czf "dist/${{ matrix.asset }}" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.variant }}
+          path: dist/${{ matrix.asset }}
+
+  build-desktop-macos:
+    name: Build macOS (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            asset: xiangqix-engine-macos-arm64.tar.gz
+          - target: x86_64-apple-darwin
+            asset: xiangqix-engine-macos-x86_64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - uses: nttld/setup-ndk@v1
-        id: ndk
+      - name: Build macOS release
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          mkdir -p dist/pkg/include
+          cp target/${{ matrix.target }}/release/xiangqix-engine dist/pkg/
+          cp target/${{ matrix.target }}/release/libxiangqix_engine.a dist/pkg/
+          cp target/${{ matrix.target }}/release/libxiangqix_engine.dylib dist/pkg/
+          cp include/xiangqix_engine.h dist/pkg/include/
+          tar -C dist/pkg -czf "dist/${{ matrix.asset }}" .
+      - uses: actions/upload-artifact@v4
         with:
-          ndk-version: r27c
-          add-to-path: false
+          name: macos-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
 
-      - name: Build bin + cdylib
-        run: |
-          NDK_BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          cargo build --release --target ${{ matrix.target }} \
-            --config "target.${{ matrix.target }}.linker=${NDK_BIN}/${{ matrix.clang }}"
-
-      - name: Package
-        run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/xiangqix-engine" \
-             "dist/xiangqix-engine-${{ inputs.tag }}-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/libxiangqix_engine.so" \
-             "dist/libxiangqix_engine-${{ inputs.tag }}-${{ matrix.target }}.so"
-
-      - name: Upload to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber
-
-  ios:
-    runs-on: macos-14
+  build-desktop-windows:
+    name: Build Windows (${{ matrix.variant }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: x86_64-baseline
+            rustflags: ""
+            asset: xiangqix-engine-windows-x86_64.zip
+          - variant: x86_64-avx2
+            rustflags: "-C target-cpu=x86-64-v3"
+            asset: xiangqix-engine-windows-x86_64-avx2.zip
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows release
+        shell: pwsh
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cargo build --release
+          New-Item -ItemType Directory -Force -Path dist/pkg/include | Out-Null
+          Copy-Item target/release/xiangqix-engine.exe dist/pkg/
+          Copy-Item target/release/xiangqix_engine.dll dist/pkg/
+          Copy-Item include/xiangqix_engine.h dist/pkg/include/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/${{ matrix.asset }}" -Force
+      - uses: actions/upload-artifact@v4
         with:
-          ref: ${{ inputs.tag }}
+          name: windows-${{ matrix.variant }}
+          path: dist/${{ matrix.asset }}
 
+  build-android:
+    name: Build Android (arm64-v8a & armeabi-v7a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: true
+      - name: Build Android libraries & binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_BIN="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi24-clang"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi24-clang"
+
+          cargo build --release --target aarch64-linux-android
+          cargo build --release --target armv7-linux-androideabi
+
+          mkdir -p dist/android/arm64-v8a dist/android/armeabi-v7a dist/android/include
+          cp target/aarch64-linux-android/release/libxiangqix_engine.so dist/android/arm64-v8a/
+          cp target/aarch64-linux-android/release/xiangqix-engine dist/android/arm64-v8a/
+          cp target/armv7-linux-androideabi/release/libxiangqix_engine.so dist/android/armeabi-v7a/
+          cp target/armv7-linux-androideabi/release/xiangqix-engine dist/android/armeabi-v7a/
+          cp include/xiangqix_engine.h dist/android/include/
+          tar -C dist/android -czf dist/xiangqix-engine-android-sdk.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-sdk
+          path: dist/xiangqix-engine-android-sdk.tar.gz
+
+  build-ios:
+    name: Build iOS (aarch64-apple-ios)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-
-      - name: Build staticlib
-        run: cargo build --release --target aarch64-apple-ios --lib
-
-      - name: Package
+      - name: Build iOS staticlib SDK
         run: |
-          mkdir -p dist
-          cp target/aarch64-apple-ios/release/libxiangqix_engine.a \
-             dist/libxiangqix_engine-${{ inputs.tag }}-aarch64-apple-ios.a
+          cargo build --release --lib --target aarch64-apple-ios
+          mkdir -p dist/ios/include
+          cp target/aarch64-apple-ios/release/libxiangqix_engine.a dist/ios/
+          cp include/xiangqix_engine.h dist/ios/include/
+          tar -C dist/ios -czf dist/xiangqix-engine-ios-arm64.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-arm64
+          path: dist/xiangqix-engine-ios-arm64.tar.gz
 
-      - name: Upload to release
+  build-wasm:
+    name: Build WASM32 SIMD128
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build wasm32-simd128 cdylib
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ inputs.tag }}" dist/* --repo "${{ github.repository }}" --clobber
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo build --release --lib --target wasm32-unknown-unknown
+          WASM_FILE="target/wasm32-unknown-unknown/release/xiangqix_engine.wasm"
+          test "$(wc -c < "$WASM_FILE")" -gt 10000
+          mkdir -p dist/wasm
+          cp "$WASM_FILE" dist/wasm/
+          tar -C dist/wasm -czf dist/xiangqix-engine-wasm32-simd128.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm32-simd128
+          path: dist/xiangqix-engine-wasm32-simd128.tar.gz
+
+  publish:
+    name: Publish GitHub Release Assets
+    needs:
+      - build-desktop-linux
+      - build-desktop-macos
+      - build-desktop-windows
+      - build-android
+      - build-ios
+      - build-wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          gh release upload "$TAG" artifacts/* --clobber

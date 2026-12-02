@@ -11,10 +11,7 @@ use crate::run_bench;
 use crate::search::{SearchConfig, SearchEngine, SearchLimits};
 use crate::types::{Color, Move};
 
-pub const ENGINE_NAME: &str = "XiangqiX Engine";
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const ENGINE_DISPLAY_NAME: &str = concat!("XiangqiX Engine ", env!("CARGO_PKG_VERSION"));
-pub const ENGINE_AUTHOR: &str = "XiangqiX / 象棋X contributors";
+pub use crate::{ENGINE_AUTHOR, ENGINE_DISPLAY_NAME, ENGINE_NAME, ENGINE_VERSION};
 
 enum WorkerCmd {
     Search {
@@ -27,6 +24,8 @@ enum WorkerCmd {
     SetThreads(usize),
     SetMultiPv(u32),
     SetSkillLevel(u8),
+    SetLimitStrength(bool),
+    SetUciElo(u16),
     SetMoveOverhead(u64),
     SetUseNnue(bool),
     SetEvalFile(String),
@@ -37,6 +36,11 @@ enum WorkerCmd {
     SetShowWdl(bool),
     ClearHash,
     Eval(Box<Position>),
+    Explain {
+        pos: Box<Position>,
+        played: Option<Move>,
+        depth: u32,
+    },
     Sync(mpsc::Sender<()>),
     Quit,
 }
@@ -120,6 +124,11 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 WorkerCmd::SetThreads(t) => engine.config.threads = t.clamp(1, 64),
                 WorkerCmd::SetMultiPv(n) => engine.config.multipv = n.clamp(1, 10),
                 WorkerCmd::SetSkillLevel(s) => engine.config.skill_level = s.min(20),
+                WorkerCmd::SetLimitStrength(flag) => engine.config.limit_strength = flag,
+                WorkerCmd::SetUciElo(elo) => {
+                    engine.config.uci_elo =
+                        elo.clamp(crate::search::MIN_UCI_ELO, crate::search::MAX_UCI_ELO);
+                }
                 WorkerCmd::SetMoveOverhead(ms) => {
                     engine.config.move_overhead_ms = ms.min(2000);
                 }
@@ -152,6 +161,29 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 WorkerCmd::Eval(pos) => {
                     let summary = engine.explain_position(&pos);
                     send_line(&worker_out, &format!("info string eval {summary}"));
+                }
+                WorkerCmd::Explain { pos, played, depth } => {
+                    if let Some(mv) = played {
+                        let limits = SearchLimits {
+                            depth: Some(depth.clamp(1, 20)),
+                            ..SearchLimits::default()
+                        };
+                        match engine.review_move(&pos, mv, &limits) {
+                            Ok(rev) => send_line(
+                                &worker_out,
+                                &format!("info string review_json {}", rev.to_json()),
+                            ),
+                            Err(err) => {
+                                send_line(&worker_out, &format!("info string explain error {err}"));
+                            }
+                        }
+                    } else {
+                        let rep = engine.analyze_position_report(&pos);
+                        send_line(
+                            &worker_out,
+                            &format!("info string explain_json {}", rep.to_json()),
+                        );
+                    }
                 }
                 WorkerCmd::Sync(ack) => {
                     let _ = ack.send(());
@@ -192,6 +224,19 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 send_line(
                     &out,
                     "option name Skill Level type spin default 20 min 0 max 20",
+                );
+                send_line(
+                    &out,
+                    "option name UCI_LimitStrength type check default false",
+                );
+                send_line(
+                    &out,
+                    &format!(
+                        "option name UCI_Elo type spin default {} min {} max {}",
+                        crate::search::DEFAULT_UCI_ELO,
+                        crate::search::MIN_UCI_ELO,
+                        crate::search::MAX_UCI_ELO
+                    ),
                 );
                 send_line(
                     &out,
@@ -321,6 +366,32 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
             "eval" => {
                 let _ = tx.send(WorkerCmd::Eval(Box::new(pos.clone())));
             }
+            "explain" => {
+                let mut played: Option<Move> = None;
+                let mut depth: u32 = 8;
+                let toks: Vec<&str> = tokens.collect();
+                let mut i = 0usize;
+                while i < toks.len() {
+                    match toks[i] {
+                        "move" if i + 1 < toks.len() => {
+                            played = Move::from_uci(toks[i + 1]);
+                            i += 2;
+                        }
+                        "depth" if i + 1 < toks.len() => {
+                            if let Ok(d) = toks[i + 1].parse::<u32>() {
+                                depth = d;
+                            }
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let _ = tx.send(WorkerCmd::Explain {
+                    pos: Box::new(pos.clone()),
+                    played,
+                    depth,
+                });
+            }
             "perft" => {
                 let d = tokens
                     .next()
@@ -443,6 +514,16 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
         "skill level" => {
             if let Ok(s) = value.parse::<u8>() {
                 let _ = tx.send(WorkerCmd::SetSkillLevel(s));
+            }
+        }
+        "uci_limitstrength" | "limitstrength" => {
+            if let Ok(flag) = value.to_ascii_lowercase().parse::<bool>() {
+                let _ = tx.send(WorkerCmd::SetLimitStrength(flag));
+            }
+        }
+        "uci_elo" | "elo" => {
+            if let Ok(elo) = value.parse::<u16>() {
+                let _ = tx.send(WorkerCmd::SetUciElo(elo));
             }
         }
         "move overhead" => {

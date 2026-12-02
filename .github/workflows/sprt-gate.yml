@@ -1,0 +1,55 @@
+name: SPRT Strength Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "Baseline git ref (branch, tag, or commit)"
+        required: true
+        default: "v5.0.0"
+      games:
+        description: "Number of SPRT games"
+        required: false
+        default: "120"
+      tc:
+        description: "Time control (base_ms+inc_ms)"
+        required: false
+        default: "1000+20"
+      concurrency:
+        description: "Parallel matches"
+        required: false
+        default: "2"
+
+jobs:
+  sprt:
+    name: SPRT vs ${{ inputs.baseline_ref }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build candidate engine
+        run: |
+          cargo build --release --bin xiangqix-engine
+          cp target/release/xiangqix-engine /tmp/engine-candidate
+
+      - name: Build baseline engine
+        run: |
+          git worktree add /tmp/baseline "${{ inputs.baseline_ref }}"
+          cargo build --manifest-path /tmp/baseline/Cargo.toml --release --bin xiangqix-engine
+          cp /tmp/baseline/target/release/xiangqix-engine /tmp/engine-baseline
+
+      - name: Run SPRT match
+        run: |
+          /tmp/engine-candidate sprt \
+            --engine1 /tmp/engine-candidate \
+            --engine2 /tmp/engine-baseline \
+            --games "${{ inputs.games }}" \
+            --tc "${{ inputs.tc }}" \
+            --concurrency "${{ inputs.concurrency }}" | tee /tmp/sprt.log
+          echo "### SPRT Result vs \`${{ inputs.baseline_ref }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 30 /tmp/sprt.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -11,6 +11,7 @@ use crate::movegen::{
     generate_legal, generate_pseudo_legal, generate_pseudo_legal_evasions, MoveList, MAX_MOVES,
 };
 use crate::position::{Position, RepetitionKind};
+use crate::search::human::{pick_human_line, HumanProfile, DEFAULT_UCI_ELO};
 use crate::search::ordering::{
     pick_next, score_captures, score_moves, MovePicker, SearchHeuristics,
 };
@@ -77,6 +78,9 @@ pub struct SearchConfig {
     pub threads: usize,
     pub multipv: u32,
     pub skill_level: u8,
+    pub limit_strength: bool,
+    pub uci_elo: u16,
+    pub human_seed: u64,
     pub move_overhead_ms: u64,
     pub use_nnue: bool,
     pub own_book: bool,
@@ -93,6 +97,9 @@ impl Default for SearchConfig {
             threads: 1,
             multipv: 1,
             skill_level: 20,
+            limit_strength: false,
+            uci_elo: DEFAULT_UCI_ELO,
+            human_seed: 0,
             move_overhead_ms: 30,
             use_nnue: true,
             own_book: false,
@@ -165,6 +172,7 @@ impl WorkerState {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct HelperJob {
     pos: Position,
     root_moves: MoveList,
@@ -217,118 +225,126 @@ impl WorkerPool {
     }
 
     fn ensure_workers(&mut self, needed_helpers: usize) {
-        if self.handles.len() >= needed_helpers {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = needed_helpers;
             return;
         }
-        let (init_job_id, init_clear, init_finny) = {
-            let guard = self.shared.0.lock().expect("pool lock");
-            (guard.job_id, guard.clear_epoch, guard.finny_epoch)
-        };
-        while self.handles.len() < needed_helpers {
-            let tid = self.handles.len() + 1;
-            let shared = Arc::clone(&self.shared);
-            let handle = thread::spawn(move || {
-                let mut state = WorkerState::new();
-                let mut last_job_id = init_job_id;
-                let mut last_clear_epoch = init_clear;
-                let mut last_finny_epoch = init_finny;
-                loop {
-                    let (job, cur_clear, cur_finny) = {
-                        let (lock, job_cv, _) = &*shared;
-                        let mut guard = lock.lock().expect("pool lock");
-                        loop {
-                            if guard.shutdown {
-                                return;
-                            }
-                            if guard.job_id != last_job_id {
-                                last_job_id = guard.job_id;
-                                if tid <= guard.active_helpers {
-                                    if let Some(ref job) = guard.job {
-                                        break (
-                                            Arc::clone(job),
-                                            guard.clear_epoch,
-                                            guard.finny_epoch,
-                                        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.handles.len() >= needed_helpers {
+                return;
+            }
+            let (init_job_id, init_clear, init_finny) = {
+                let guard = self.shared.0.lock().expect("pool lock");
+                (guard.job_id, guard.clear_epoch, guard.finny_epoch)
+            };
+            while self.handles.len() < needed_helpers {
+                let tid = self.handles.len() + 1;
+                let shared = Arc::clone(&self.shared);
+                let handle = thread::spawn(move || {
+                    let mut state = WorkerState::new();
+                    let mut last_job_id = init_job_id;
+                    let mut last_clear_epoch = init_clear;
+                    let mut last_finny_epoch = init_finny;
+                    loop {
+                        let (job, cur_clear, cur_finny) = {
+                            let (lock, job_cv, _) = &*shared;
+                            let mut guard = lock.lock().expect("pool lock");
+                            loop {
+                                if guard.shutdown {
+                                    return;
+                                }
+                                if guard.job_id != last_job_id {
+                                    last_job_id = guard.job_id;
+                                    if tid <= guard.active_helpers {
+                                        if let Some(ref job) = guard.job {
+                                            break (
+                                                Arc::clone(job),
+                                                guard.clear_epoch,
+                                                guard.finny_epoch,
+                                            );
+                                        }
                                     }
                                 }
+                                guard = job_cv.wait(guard).expect("pool wait");
                             }
-                            guard = job_cv.wait(guard).expect("pool wait");
+                        };
+
+                        struct PendingGuard {
+                            shared: Arc<(Mutex<PoolInner>, Condvar, Condvar)>,
+                            res: Option<HelperResult>,
                         }
-                    };
-
-                    struct PendingGuard {
-                        shared: Arc<(Mutex<PoolInner>, Condvar, Condvar)>,
-                        res: Option<HelperResult>,
-                    }
-                    impl Drop for PendingGuard {
-                        fn drop(&mut self) {
-                            let (lock, _, done_cv) = &*self.shared;
-                            let mut guard = lock.lock().expect("pool lock");
-                            if let Some(r) = self.res.take() {
-                                guard.results.push(r);
-                            }
-                            guard.pending = guard.pending.saturating_sub(1);
-                            if guard.pending == 0 {
-                                done_cv.notify_one();
+                        impl Drop for PendingGuard {
+                            fn drop(&mut self) {
+                                let (lock, _, done_cv) = &*self.shared;
+                                let mut guard = lock.lock().expect("pool lock");
+                                if let Some(r) = self.res.take() {
+                                    guard.results.push(r);
+                                }
+                                guard.pending = guard.pending.saturating_sub(1);
+                                if guard.pending == 0 {
+                                    done_cv.notify_one();
+                                }
                             }
                         }
-                    }
 
-                    let mut done_guard = PendingGuard {
-                        shared: Arc::clone(&shared),
-                        res: None,
-                    };
+                        let mut done_guard = PendingGuard {
+                            shared: Arc::clone(&shared),
+                            res: None,
+                        };
 
-                    if cur_clear != last_clear_epoch {
-                        state.heuristics.clear();
-                        state.finny.reset();
-                        state.last_nnue_ptr = 0;
-                        last_clear_epoch = cur_clear;
-                        last_finny_epoch = cur_finny;
-                    } else {
-                        state.heuristics.decay_history();
-                        if cur_finny != last_finny_epoch {
+                        if cur_clear != last_clear_epoch {
+                            state.heuristics.clear();
                             state.finny.reset();
                             state.last_nnue_ptr = 0;
+                            last_clear_epoch = cur_clear;
                             last_finny_epoch = cur_finny;
+                        } else {
+                            state.heuristics.decay_history();
+                            if cur_finny != last_finny_epoch {
+                                state.finny.reset();
+                                state.last_nnue_ptr = 0;
+                                last_finny_epoch = cur_finny;
+                            }
                         }
-                    }
 
-                    let mut h_pos = job.pos.clone();
-                    let active_nnue = job.active_nnue.as_deref();
-                    prepare_acc_stack(&h_pos, active_nnue, &mut state);
-                    let finny = active_nnue.is_some().then_some(&mut *state.finny);
-                    let mut worker = SearchWorker {
-                        tt: job.tt.as_ref(),
-                        heuristics: &mut state.heuristics,
-                        active_nnue,
-                        acc_stack: &mut state.acc_stack,
-                        finny,
-                        lmr: job.lmr.as_ref(),
-                        params: job.params,
-                        contempt: job.contempt,
-                        tm: job.tm.as_ref(),
-                        stop_flag: job.stop_flag.as_ref(),
-                        helper_stop: Some(job.helper_stop.as_ref()),
-                        shared_nodes: Some(job.shared_nodes.as_ref()),
-                        unflushed_nodes: 0,
-                        root_depth: 1,
-                        pv: PvTable::new(),
-                        nodes: 0,
-                        seldepth: 0,
-                        aborted: false,
-                        allow_abort: true,
-                        prev_moves: [None; MAX_PLY],
-                        eval_stack: [EVAL_NONE_I32; MAX_PLY],
-                        excluded_move: [Move::NONE; MAX_PLY],
-                        cutoff_cnt: [0; MAX_PLY + 2],
-                        root_move_nodes: [0; MAX_MOVES],
-                    };
-                    done_guard.res = worker.run_helper(&mut h_pos, &job.root_moves, tid);
-                    worker.flush_nodes();
-                }
-            });
-            self.handles.push(handle);
+                        let mut h_pos = job.pos.clone();
+                        let active_nnue = job.active_nnue.as_deref();
+                        prepare_acc_stack(&h_pos, active_nnue, &mut state);
+                        let finny = active_nnue.is_some().then_some(&mut *state.finny);
+                        let mut worker = SearchWorker {
+                            tt: job.tt.as_ref(),
+                            heuristics: &mut state.heuristics,
+                            active_nnue,
+                            acc_stack: &mut state.acc_stack,
+                            finny,
+                            lmr: job.lmr.as_ref(),
+                            params: job.params,
+                            contempt: job.contempt,
+                            tm: job.tm.as_ref(),
+                            stop_flag: job.stop_flag.as_ref(),
+                            helper_stop: Some(job.helper_stop.as_ref()),
+                            shared_nodes: Some(job.shared_nodes.as_ref()),
+                            unflushed_nodes: 0,
+                            root_depth: 1,
+                            pv: PvTable::new(),
+                            nodes: 0,
+                            seldepth: 0,
+                            aborted: false,
+                            allow_abort: true,
+                            prev_moves: [None; MAX_PLY],
+                            eval_stack: [EVAL_NONE_I32; MAX_PLY],
+                            excluded_move: [Move::NONE; MAX_PLY],
+                            cutoff_cnt: [0; MAX_PLY + 2],
+                            root_move_nodes: [0; MAX_MOVES],
+                        };
+                        done_guard.res = worker.run_helper(&mut h_pos, &job.root_moves, tid);
+                        worker.flush_nodes();
+                    }
+                });
+                self.handles.push(handle);
+            }
         }
     }
 
@@ -531,6 +547,14 @@ impl SearchEngine {
         Ok(())
     }
 
+    /// Loads `.xqnn` weights directly from an in-memory byte slice (e.g. mobile App Bundle / WASM).
+    pub fn load_nnue_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let weights = NnueWeights::from_bytes(bytes)?;
+        self.custom_nnue = Some(Arc::new(weights));
+        self.reset_finny_tables();
+        Ok(())
+    }
+
     pub fn load_book_file(&mut self, path: &str) -> Result<(), String> {
         let trimmed = path.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<internal>") {
@@ -538,6 +562,13 @@ impl SearchEngine {
             return Ok(());
         }
         let book = OpeningBook::load_from_file(trimmed)?;
+        self.custom_book = Some(Arc::new(book));
+        Ok(())
+    }
+
+    /// Loads a `.xqbook` v1 binary opening book directly from an in-memory buffer.
+    pub fn load_book_bytes(&mut self, bytes: Arc<[u8]>) -> Result<(), String> {
+        let book = OpeningBook::from_binary_bytes(bytes)?;
         self.custom_book = Some(Arc::new(book));
         Ok(())
     }
@@ -552,6 +583,21 @@ impl SearchEngine {
     /// Formats a diagnostic evaluation summary using the engine's active NNUE/HCE configuration.
     pub fn explain_position(&self, pos: &Position) -> String {
         HceEvaluator::explain_position(pos, self.active_nnue())
+    }
+
+    /// Returns a structured tactical & positional diagnosis report for `pos`.
+    pub fn analyze_position_report(&self, pos: &Position) -> crate::explain::PositionReport {
+        crate::explain::analyze_position_report(pos, self.active_nnue())
+    }
+
+    /// Compares `played` against the engine's best move at `pos` and produces a structured review.
+    pub fn review_move(
+        &mut self,
+        pos: &Position,
+        played: Move,
+        limits: &SearchLimits,
+    ) -> Result<crate::explain::MoveReview, String> {
+        crate::explain::review_move(self, pos, played, limits)
     }
 
     pub fn set_hash_mb(&mut self, hash_mb: usize) {
@@ -633,10 +679,19 @@ impl SearchEngine {
                 0
             } else {
                 self.book_nonce = self.book_nonce.wrapping_add(1);
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as u64)
-                    .unwrap_or(0);
+                let nanos = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_nanos() as u64)
+                            .unwrap_or(0)
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        pos.hash.rotate_left(17)
+                    }
+                };
                 self.book_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ nanos
             };
             if let Some(bm) = book.probe(pos, variety_seed) {
@@ -669,24 +724,43 @@ impl SearchEngine {
         self.tt.new_search();
         self.main_state.heuristics.decay_history();
 
-        let num_threads = self.config.threads.clamp(1, 64);
+        let human_profile = if self.config.limit_strength {
+            Some(HumanProfile::from_elo(self.config.uci_elo))
+        } else {
+            HumanProfile::from_skill_level(self.config.skill_level.min(20))
+        };
+
+        let num_threads = if cfg!(target_arch = "wasm32")
+            || human_profile.is_some_and(|p| p.node_budget.is_some() || p.temperature_cp > 0.0)
+        {
+            1
+        } else {
+            self.config.threads.clamp(1, 64)
+        };
 
         let mut eff_limits = limits.clone();
         eff_limits.move_overhead_ms = self.config.move_overhead_ms;
 
-        let skill = self.config.skill_level.min(20);
-        let default_depth = if skill < 20 {
-            (1 + (skill as u32) / 2).max(1)
+        let default_depth = if let Some(prof) = human_profile {
+            prof.max_depth
         } else {
             64
         };
-        if skill < 20 {
+        if let Some(prof) = human_profile {
             eff_limits.depth = Some(
                 eff_limits
                     .depth
-                    .map(|d| d.min(default_depth))
-                    .unwrap_or(default_depth),
+                    .map(|d| d.min(prof.max_depth))
+                    .unwrap_or(prof.max_depth),
             );
+            if let Some(node_cap) = prof.node_budget {
+                eff_limits.nodes = Some(
+                    eff_limits
+                        .nodes
+                        .map(|n| n.min(node_cap))
+                        .unwrap_or(node_cap),
+                );
+            }
         }
 
         let tm = Arc::new(TimeManager::new(
@@ -696,8 +770,12 @@ impl SearchEngine {
             ponder_flag,
         ));
         let req_multipv = self.config.multipv.clamp(1, 10) as usize;
-        let active_pvs = if skill < 20 && req_multipv == 1 {
-            root_moves.len.min(4)
+        let active_pvs = if let Some(prof) = human_profile {
+            if req_multipv == 1 {
+                root_moves.len.min(prof.candidate_pvs)
+            } else {
+                req_multipv.min(root_moves.len)
+            }
         } else {
             req_multipv.min(root_moves.len)
         };
@@ -980,7 +1058,7 @@ impl SearchEngine {
                     prev_main_score = first.score_cp;
                 }
 
-                if skill == 20 || req_multipv > 1 {
+                if human_profile.is_none() || req_multipv > 1 {
                     for line in &iter_lines {
                         on_line(line);
                     }
@@ -1033,7 +1111,7 @@ impl SearchEngine {
             for line in &mut best_lines {
                 line.nodes = total_nodes;
             }
-            if skill == 20 && active_pvs == 1 && !best_lines.is_empty() {
+            if human_profile.is_none() && active_pvs == 1 && !best_lines.is_empty() {
                 vote_smp_best_line(&mut best_lines[0], helper_results, root_phase, &mut on_line);
             }
         }
@@ -1059,8 +1137,18 @@ impl SearchEngine {
             total_nodes = n;
         }
 
-        let picked_line = if skill < 20 && best_lines.len() > 1 {
-            pick_skill_line(&best_lines, skill, pos.hash)
+        let picked_line = if let Some(prof) = human_profile {
+            if best_lines.len() > 1 {
+                let seed = if self.config.human_seed != 0 {
+                    self.config.human_seed ^ (pos.history.len() as u64)
+                } else {
+                    self.book_nonce = self.book_nonce.wrapping_add(1);
+                    self.book_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pos.history.len() as u64)
+                };
+                pick_human_line(&work_pos, &best_lines, &prof, seed)
+            } else {
+                &best_lines[0]
+            }
         } else {
             &best_lines[0]
         };
@@ -1072,7 +1160,7 @@ impl SearchEngine {
             .unwrap_or_else(|| root_moves.as_slice()[0]);
         let ponder = picked_line.pv.get(1).copied();
 
-        let emitted_lines = if skill < 20 && req_multipv == 1 {
+        let emitted_lines = if human_profile.is_some() && req_multipv == 1 {
             vec![SearchLine {
                 multipv: 1,
                 ..picked_line.clone()
@@ -1152,31 +1240,6 @@ fn vote_smp_best_line<F>(
             on_line(main_line);
         }
     }
-}
-
-fn pick_skill_line(lines: &[SearchLine], skill: u8, seed: u64) -> &SearchLine {
-    let top_score = lines[0].score_cp;
-    let weakness = (20 - skill) as i32;
-    let max_drop = weakness * 22;
-    let mut best_idx = 0usize;
-    let mut best_noisy = i32::MIN;
-    let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
-
-    for (i, line) in lines.iter().enumerate() {
-        if top_score - line.score_cp > max_drop {
-            continue;
-        }
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        let noise = ((rng % ((weakness as u64 * 25).max(1))) as i32) - (weakness * 10);
-        let val = line.score_cp + noise;
-        if val > best_noisy {
-            best_noisy = val;
-            best_idx = i;
-        }
-    }
-    &lines[best_idx]
 }
 
 fn prepare_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>, state: &mut WorkerState) {
@@ -1371,6 +1434,7 @@ impl<'a> SearchWorker<'a> {
         stop
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn run_helper(
         &mut self,
         pos: &mut Position,

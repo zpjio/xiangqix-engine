@@ -2,8 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::search::clock::MonotonicClock;
 use crate::types::{Color, Move};
 
 #[derive(Clone, Debug, Default)]
@@ -25,7 +26,7 @@ pub struct SearchLimits {
 }
 
 pub struct TimeManager {
-    start: Instant,
+    start: MonotonicClock,
     soft_ms: Option<u64>,
     hard_ms: Option<u64>,
     max_depth: u32,
@@ -75,7 +76,7 @@ impl TimeManager {
         };
 
         Self {
-            start: Instant::now(),
+            start: MonotonicClock::now(),
             soft_ms,
             hard_ms,
             max_depth,
@@ -125,7 +126,7 @@ impl TimeManager {
 
     #[inline]
     pub fn elapsed_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        self.start.elapsed_ms()
     }
 
     #[inline]

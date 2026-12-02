@@ -2,13 +2,14 @@
 
 use std::process::ExitCode;
 
+use xiangqix_engine::book::{OpeningBook, DEFAULT_BOOK};
 use xiangqix_engine::eval::nnue::run_nnue_tune;
 use xiangqix_engine::matchplay::{run_sprt, run_spsa, MatchLimit, SprtConfig, SpsaConfig};
 use xiangqix_engine::movegen::perft;
 use xiangqix_engine::search::params::ParamGroup;
-use xiangqix_engine::search::{SearchConfig, SearchEngine};
+use xiangqix_engine::search::{SearchConfig, SearchEngine, SearchLimits};
 use xiangqix_engine::tuning::{run_datagen_with_openings, run_texel_tune};
-use xiangqix_engine::{run_bench_with_eval, uci, Position, ENGINE_DISPLAY_NAME};
+use xiangqix_engine::{run_bench_with_eval, uci, Move, Position, ENGINE_DISPLAY_NAME};
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -55,6 +56,9 @@ fn print_help() {
     println!("  xiangqix-engine bench [depth] [threads] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine perft [depth]");
     println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
+    println!("  xiangqix-engine explain [--fen <fen>] [--move <uci>] [--depth D] [--evalfile <net.xqnn>] [--json]");
+    println!("  xiangqix-engine book-build --in <lines.txt> --out <book.xqbook>");
+    println!("  xiangqix-engine book-probe [--book <book.xqbook>] [--fen <fen>]");
     println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--openings <path.epd>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
     println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--openings <path.epd>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
     println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--openings <path.epd>] [--evalfile <net.xqnn>] [--out <file>]");
@@ -286,6 +290,124 @@ fn main() -> ExitCode {
                 .unwrap_or(100);
             let out = parse_flag(&args, "--out").unwrap_or_else(|| "xiangqix.xqnn".to_string());
             run_nnue_tune(&data, epochs, &out);
+        }
+        Some("explain") => {
+            let evalfile = parse_flag(&args[1..], "--evalfile");
+            let fen = parse_flag(&args[1..], "--fen")
+                .unwrap_or_else(|| xiangqix_engine::START_FEN.to_string());
+            let played_str = parse_flag(&args[1..], "--move");
+            let depth = parse_flag(&args[1..], "--depth")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(8)
+                .clamp(1, 20);
+            let as_json = args[1..].iter().any(|a| a == "--json");
+
+            let pos = match Position::from_fen(&fen) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: invalid FEN: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut engine = SearchEngine::new(SearchConfig::default());
+            if let Some(ef) = evalfile.as_deref() {
+                if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") {
+                    engine.config.use_nnue = false;
+                } else if let Err(e) = engine.load_nnue_file(ef) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(mv_str) = played_str {
+                let Some(mv) = Move::from_uci(mv_str.trim()) else {
+                    eprintln!("error: invalid UCI move '{mv_str}'");
+                    return ExitCode::FAILURE;
+                };
+                let limits = SearchLimits {
+                    depth: Some(depth),
+                    ..SearchLimits::default()
+                };
+                match engine.review_move(&pos, mv, &limits) {
+                    Ok(rev) => {
+                        if as_json {
+                            println!("{}", rev.to_json());
+                        } else {
+                            println!("{}", rev.explanation_zh);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                let rep = engine.analyze_position_report(&pos);
+                if as_json {
+                    println!("{}", rep.to_json());
+                } else {
+                    println!("{}", rep.summary_zh);
+                }
+            }
+        }
+        Some("book-build") => {
+            let Some(input) = parse_flag(&args[1..], "--in") else {
+                eprintln!("error: missing required flag --in <lines.txt>");
+                return ExitCode::FAILURE;
+            };
+            let out = parse_flag(&args[1..], "--out").unwrap_or_else(|| "book.xqbook".to_string());
+            let book = if input.eq_ignore_ascii_case("<internal>") {
+                OpeningBook::init_builtin()
+            } else {
+                match OpeningBook::load_from_file(&input) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            if let Err(e) = book.save_binary(&out) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "built xqbook '{out}' ({} positions, {} entries)",
+                book.len_positions(),
+                book.len_entries()
+            );
+        }
+        Some("book-probe") => {
+            let book_path = parse_flag(&args[1..], "--book");
+            let fen = parse_flag(&args[1..], "--fen")
+                .unwrap_or_else(|| xiangqix_engine::START_FEN.to_string());
+            let pos = match Position::from_fen(&fen) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: invalid FEN: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let loaded: Option<OpeningBook> = if let Some(path) = book_path {
+                match OpeningBook::load_from_file(&path) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            let book = loaded.as_ref().unwrap_or(&*DEFAULT_BOOK);
+            let entries = book.probe_all(&pos);
+            if entries.is_empty() {
+                println!("(no book moves)");
+            } else {
+                for e in entries {
+                    let zh = pos.move_to_chinese(e.mv).unwrap_or_else(|_| e.mv.to_uci());
+                    println!("{} ({}) weight={}", e.mv.to_uci(), zh, e.weight);
+                }
+            }
         }
         _ => {
             uci::run_stdio();

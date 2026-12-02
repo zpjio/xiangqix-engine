@@ -5,29 +5,50 @@ pub mod bitboard;
 pub mod book;
 pub mod endgame;
 pub mod eval;
+pub mod explain;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
+pub mod host;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod matchplay;
 pub mod movegen;
 pub mod notation;
 pub mod position;
 pub mod search;
 pub mod tt;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tuning;
 pub mod types;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod uci;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 pub mod zobrist;
+
+pub const ENGINE_NAME: &str = "XiangqiX Engine";
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ENGINE_DISPLAY_NAME: &str = concat!("XiangqiX Engine ", env!("CARGO_PKG_VERSION"));
+pub const ENGINE_AUTHOR: &str = "XiangqiX / 象棋X contributors";
 
 pub use book::{OpeningBook, DEFAULT_BOOK};
 pub use eval::{FinnyTable, NnueAccumulator, NnueWeights};
+pub use explain::{
+    analyze_position_report, review_move, MoveGrade, MoveReview, PhaseKind, PositionReport,
+    TacticalMotif, TacticalMotifKind,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::{EmbeddedEngineHost, SearchHandle};
+pub use host::{EngineOptionUpdate, LocalEngineSession};
 pub use notation::{move_to_chinese, parse_chinese_move};
 pub use position::{Position, START_FEN};
-pub use search::{SearchConfig, SearchEngine, SearchLimits, SearchLine, SearchOutcome};
+pub use search::{
+    HumanProfile, MonotonicClock, SearchConfig, SearchEngine, SearchLimits, SearchLine,
+    SearchOutcome, XiangqiGrade,
+};
 pub use types::{Color, Move, Piece, PieceKind, Square};
-pub use uci::{ENGINE_AUTHOR, ENGINE_DISPLAY_NAME, ENGINE_NAME, ENGINE_VERSION};
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Runs a deterministic multi-position benchmark for speed & node regression checks.
 pub fn run_bench(depth: u32) -> (u64, u128) {
@@ -39,7 +60,7 @@ pub fn run_bench_threads(depth: u32, threads: usize) -> (u64, u128) {
     run_bench_with_eval(depth, threads, None).expect("default internal bench")
 }
 
-/// Runs the multi-position benchmark with optional `EvalFile` (`.xqnn` v1 or `"none"`/`"hce"`).
+/// Runs the multi-position benchmark with optional `EvalFile` (`.xqnn` or `"none"`/`"hce"`).
 pub fn run_bench_with_eval(
     depth: u32,
     threads: usize,
@@ -70,7 +91,7 @@ pub fn run_bench_with_eval(
         ..SearchLimits::default()
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let start = Instant::now();
+    let start = MonotonicClock::now();
     let mut total_nodes = 0u64;
 
     for fen in BENCH_FENS {
@@ -79,5 +100,5 @@ pub fn run_bench_with_eval(
         total_nodes = total_nodes.saturating_add(outcome.nodes);
     }
 
-    Ok((total_nodes, start.elapsed().as_millis().max(1)))
+    Ok((total_nodes, (start.elapsed_ms() as u128).max(1)))
 }

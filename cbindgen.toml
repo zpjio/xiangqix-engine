@@ -1,0 +1,28 @@
+language = "C"
+cpp_compat = true
+include_guard = "XIANGQIX_ENGINE_H"
+pragma_once = false
+autogen_warning = "/* Generated from src/ffi.rs for XiangqiX Engine C-ABI. */"
+include_version = false
+tab_width = 4
+style = "both"
+
+[export]
+include = [
+    "XiangqiEngineHandle",
+    "XiangqiSearchInfo",
+    "XiangqiInfoCallback",
+    "XQ_ABI_VERSION",
+    "XQ_OK",
+    "XQ_ERR_NULL_PTR",
+    "XQ_ERR_INVALID_UTF8",
+    "XQ_ERR_INVALID_FEN",
+    "XQ_ERR_ILLEGAL_MOVE",
+    "XQ_ERR_BUFFER_TOO_SMALL",
+    "XQ_ERR_INVALID_OPTION",
+    "XQ_ERR_PANIC",
+]
+
+[parse]
+parse_deps = false
+include = ["xiangqix-engine"]

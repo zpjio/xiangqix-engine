@@ -1501,6 +1501,17 @@ pub fn vec_add_i16_n<const N: usize>(acc: &mut [i16; MAX_L1_SIZE], w: &[i16; MAX
             i += 32;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::{i16x8_add, v128, v128_load, v128_store};
+        let mut i = 0;
+        while i < N {
+            let a = v128_load(acc.as_ptr().add(i) as *const v128);
+            let b = v128_load(w.as_ptr().add(i) as *const v128);
+            v128_store(acc.as_mut_ptr().add(i) as *mut v128, i16x8_add(a, b));
+            i += 8;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1508,7 +1519,10 @@ pub fn vec_add_i16_n<const N: usize>(acc: &mut [i16; MAX_L1_SIZE], w: &[i16; MAX
             return;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         for i in 0..N {
             acc[i] = acc[i].wrapping_add(w[i]);
@@ -1538,6 +1552,17 @@ pub fn vec_sub_i16_n<const N: usize>(acc: &mut [i16; MAX_L1_SIZE], w: &[i16; MAX
             i += 32;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::{i16x8_sub, v128, v128_load, v128_store};
+        let mut i = 0;
+        while i < N {
+            let a = v128_load(acc.as_ptr().add(i) as *const v128);
+            let b = v128_load(w.as_ptr().add(i) as *const v128);
+            v128_store(acc.as_mut_ptr().add(i) as *mut v128, i16x8_sub(a, b));
+            i += 8;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1545,7 +1570,10 @@ pub fn vec_sub_i16_n<const N: usize>(acc: &mut [i16; MAX_L1_SIZE], w: &[i16; MAX
             return;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         for i in 0..N {
             acc[i] = acc[i].wrapping_sub(w[i]);
@@ -1593,6 +1621,21 @@ pub fn vec_copy_add_sub_i16_n<const N: usize>(
             i += 32;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::{i16x8_add, i16x8_sub, v128, v128_load, v128_store};
+        let mut i = 0;
+        while i < N {
+            let s = v128_load(src.as_ptr().add(i) as *const v128);
+            let aw = v128_load(add_w.as_ptr().add(i) as *const v128);
+            let sw = v128_load(sub_w.as_ptr().add(i) as *const v128);
+            v128_store(
+                dst.as_mut_ptr().add(i) as *mut v128,
+                i16x8_sub(i16x8_add(s, aw), sw),
+            );
+            i += 8;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1600,7 +1643,10 @@ pub fn vec_copy_add_sub_i16_n<const N: usize>(
             return;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         for i in 0..N {
             dst[i] = src[i].wrapping_add(add_w[i]).wrapping_sub(sub_w[i]);
@@ -1656,6 +1702,22 @@ pub fn vec_copy_add_sub2_i16_n<const N: usize>(
             i += 32;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::{i16x8_add, i16x8_sub, v128, v128_load, v128_store};
+        let mut i = 0;
+        while i < N {
+            let s = v128_load(src.as_ptr().add(i) as *const v128);
+            let aw = v128_load(add_w.as_ptr().add(i) as *const v128);
+            let sw1 = v128_load(sub_w1.as_ptr().add(i) as *const v128);
+            let sw2 = v128_load(sub_w2.as_ptr().add(i) as *const v128);
+            v128_store(
+                dst.as_mut_ptr().add(i) as *mut v128,
+                i16x8_sub(i16x8_sub(i16x8_add(s, aw), sw1), sw2),
+            );
+            i += 8;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1663,7 +1725,10 @@ pub fn vec_copy_add_sub2_i16_n<const N: usize>(
             return;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         for i in 0..N {
             dst[i] = src[i]

@@ -594,3 +594,84 @@ fn uci_evalfile_v3_hot_swap() {
         ("v3_384_16_again", p16),
     ]);
 }
+
+#[test]
+fn uci_limit_strength_and_explain_commands() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xiangqix-engine"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn xiangqix-engine");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+
+    writeln!(stdin, "uci").unwrap();
+    stdin.flush().unwrap();
+    let mut saw_limit_opt = false;
+    let mut saw_elo_opt = false;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let t = line.trim();
+        if t.contains("option name UCI_LimitStrength") {
+            saw_limit_opt = true;
+        }
+        if t.contains("option name UCI_Elo") {
+            saw_elo_opt = true;
+        }
+        if t == "uciok" {
+            break;
+        }
+    }
+    assert!(saw_limit_opt && saw_elo_opt);
+
+    writeln!(stdin, "setoption name Use NNUE value false").unwrap();
+    writeln!(stdin, "setoption name UCI_LimitStrength value true").unwrap();
+    writeln!(stdin, "setoption name UCI_Elo value 1300").unwrap();
+    writeln!(stdin, "position startpos").unwrap();
+    writeln!(stdin, "go movetime 80").unwrap();
+    stdin.flush().unwrap();
+    let mut got_bm = false;
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim().starts_with("bestmove ") {
+            got_bm = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(got_bm);
+
+    // Explain position & review move over UCI
+    writeln!(stdin, "setoption name UCI_LimitStrength value false").unwrap();
+    writeln!(stdin, "position fen 4k4/9/9/9/4r4/9/4R4/9/9/3K5 w - - 0 1").unwrap();
+    writeln!(stdin, "explain").unwrap();
+    writeln!(stdin, "explain move e3a3 depth 3").unwrap();
+    writeln!(stdin, "isready").unwrap();
+    stdin.flush().unwrap();
+
+    let mut saw_explain = false;
+    let mut saw_review = false;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let t = line.trim();
+        if t.starts_with("info string explain_json ") && t.contains("\"motifs\":[") {
+            saw_explain = true;
+        }
+        if t.starts_with("info string review_json ") && t.contains("\"bestUci\":\"e3e5\"") {
+            saw_review = true;
+        }
+        if t == "readyok" {
+            break;
+        }
+    }
+    assert!(saw_explain, "expected explain_json output");
+    assert!(saw_review, "expected review_json output");
+
+    writeln!(stdin, "quit").unwrap();
+    stdin.flush().unwrap();
+    assert!(child.wait().unwrap().success());
+}
