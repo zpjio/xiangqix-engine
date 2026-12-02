@@ -25,7 +25,7 @@ sha256sum xiangqix_v3_1.xqnn
 | `xiangqix_v3.xqnn` | 5,819,212 | `c2adfa1ba834e0a6aee51739d54d292ffabb99925c91828dc70d5b7eb7e6095a` | v3.0 | L1=384，37M 样本，val_mse 0.005790 |
 | `xiangqix_v3_1.xqnn` | 5,819,212 | `21f873ce17330c61ea245bae7324082b505a02fb6fefaa51beee894b286064e6` | v3.1 | 55M 样本，val_mse 0.005051 |
 | `xiangqix_v4_0.xqnn` | 5,857,100 | `427bbcaf06492262237efe871c481216f3548222932030af1d1c6f9ffd9ecba9` | v4.0 | `.xqnn` v2 架构（L1=384 + Slot-31 passthrough），STE QAT，77M 样本，val_mse 0.003980 |
-| `xiangqix_v5_0.xqnn` | 5,978,060 | `c6926eb4d8f112f0d707b27c4ca2b1f15d64b02a9a5d2f3675e76b38ad501f46` | v5.0 | **当前最新正式版**，`.xqnn` v3 架构（L1=384, L2=16 + 8 桶增量 PSQT），STE QAT，102M 样本，quant_val_mse 0.003680 |
+| `xiangqix_v5_0.xqnn` | 5,978,060 | `c6926eb4d8f112f0d707b27c4ca2b1f15d64b02a9a5d2f3675e76b38ad501f46` | v5.0 / v5.1 | **当前最新正式版（挂于 `v5.1.0` Release）**，`.xqnn` v3 架构（L1=384, L2=16 + 8 桶增量 PSQT），STE QAT，102M 样本，quant_val_mse 0.003680 |
 
 ## 发版纪律
 
