@@ -94,6 +94,7 @@ pub struct PositionReport {
     pub material_diff_cp: i32,
     pub endgame_scale_12: i32,
     pub endgame_label: Option<&'static str>,
+    pub opening_name_zh: Option<&'static str>,
     pub motifs: Vec<TacticalMotif>,
     pub summary_zh: String,
 }
@@ -203,6 +204,7 @@ pub fn analyze_position_report(
     let them = EndgameMaterial::from_position(pos, pos.side.opposite());
     let endgame_scale_12 = compute_endgame_scale_12(&us, &them, score_cp);
     let endgame_label = endgame_fortress_label(pos, score_cp);
+    let opening_name_zh = crate::openings::identify_opening(pos);
     let motifs = detect_motifs(pos, score_cp);
 
     let eval_desc = if red_cp >= 300 {
@@ -223,6 +225,9 @@ pub fn analyze_position_report(
         eval_desc,
         red_cp
     );
+    if let Some(op) = opening_name_zh {
+        summary_zh.push_str(&format!("，布局：{op}"));
+    }
     if let Some(eg) = endgame_label {
         summary_zh.push_str(&format!("，属于{eg}"));
     }
@@ -243,6 +248,7 @@ pub fn analyze_position_report(
         material_diff_cp,
         endgame_scale_12,
         endgame_label,
+        opening_name_zh,
         motifs,
         summary_zh,
     }

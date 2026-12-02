@@ -52,10 +52,13 @@ fn threat_pair(from_sq: usize, to_idx: usize, opp_threats: Bitboard) -> (usize, 
     (ft, tt)
 }
 
+pub const LOW_PLY_HIST_DEPTH: usize = 4;
+
 #[derive(Clone)]
 pub struct SearchHeuristics {
     pub killers: [[Move; 2]; MAX_PLY],
     pub history: [[[[i16; 2]; 2]; NUM_SQUARES]; NUM_PIECES],
+    pub low_ply_history: [[[i16; NUM_SQUARES]; NUM_PIECES]; LOW_PLY_HIST_DEPTH],
     pub countermoves: [[Move; NUM_SQUARES]; NUM_PIECES],
     pub cap_history: [[[i32; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES],
     pub cont_history: Box<[i16]>,
@@ -75,6 +78,7 @@ impl SearchHeuristics {
         Self {
             killers: [[Move::NONE; 2]; MAX_PLY],
             history: [[[[0; 2]; 2]; NUM_SQUARES]; NUM_PIECES],
+            low_ply_history: [[[0; NUM_SQUARES]; NUM_PIECES]; LOW_PLY_HIST_DEPTH],
             countermoves: [[Move::NONE; NUM_SQUARES]; NUM_PIECES],
             cap_history: [[[0; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES],
             cont_history: vec![0i16; CONT_NONE * CONT_NONE].into_boxed_slice(),
@@ -87,6 +91,7 @@ impl SearchHeuristics {
     pub fn clear(&mut self) {
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.history = [[[[0; 2]; 2]; NUM_SQUARES]; NUM_PIECES];
+        self.low_ply_history = [[[0; NUM_SQUARES]; NUM_PIECES]; LOW_PLY_HIST_DEPTH];
         self.countermoves = [[Move::NONE; NUM_SQUARES]; NUM_PIECES];
         self.cap_history = [[[0; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES];
         self.cont_history.fill(0);
@@ -103,6 +108,13 @@ impl SearchHeuristics {
                     for v in ft_row.iter_mut() {
                         *v /= 2;
                     }
+                }
+            }
+        }
+        for ply_row in &mut self.low_ply_history {
+            for piece_row in ply_row.iter_mut() {
+                for v in piece_row.iter_mut() {
+                    *v /= 2;
                 }
             }
         }
@@ -142,6 +154,28 @@ impl SearchHeuristics {
         };
         let idx = (pp * NUM_SQUARES + pt) * CONT_NONE + (piece_idx * NUM_SQUARES + to_idx);
         apply_history_i16(&mut self.cont_history[idx], bonus);
+    }
+
+    #[inline]
+    pub fn low_ply_hist_get(&self, ply: usize, piece_idx: usize, to_idx: usize) -> i32 {
+        if ply < LOW_PLY_HIST_DEPTH {
+            self.low_ply_history[ply][piece_idx][to_idx] as i32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn update_low_ply_history(
+        &mut self,
+        ply: usize,
+        piece_idx: usize,
+        to_idx: usize,
+        bonus: i32,
+    ) {
+        if ply < LOW_PLY_HIST_DEPTH {
+            apply_history_i16(&mut self.low_ply_history[ply][piece_idx][to_idx], bonus);
+        }
     }
 
     #[inline]
@@ -411,6 +445,7 @@ enum PickStage {
 pub struct MovePicker {
     stage: PickStage,
     in_check: bool,
+    ply: usize,
     tt_move: Move,
     excluded: Move,
     killer1: Move,
@@ -451,6 +486,7 @@ impl MovePicker {
         Self {
             stage: PickStage::TtMove,
             in_check,
+            ply,
             tt_move,
             excluded,
             killer1,
@@ -642,6 +678,10 @@ impl MovePicker {
                             self.prev1,
                             self.prev2,
                             self.prev4,
+                        ) + heuristics.low_ply_hist_get(
+                            self.ply,
+                            mover.index(),
+                            mv.to_sq().index(),
                         );
                         q_len += 1;
                     }

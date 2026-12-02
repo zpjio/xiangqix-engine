@@ -405,6 +405,7 @@ pub struct SearchEngine {
     worker_pool: WorkerPool,
     custom_nnue: Option<Arc<NnueWeights>>,
     custom_book: Option<Arc<OpeningBook>>,
+    custom_tb: Option<Arc<crate::tb::Tablebase>>,
     book_nonce: u64,
     lmr_table: Arc<[[i32; 64]; 64]>,
     pub config: SearchConfig,
@@ -504,6 +505,7 @@ impl SearchEngine {
             worker_pool: WorkerPool::new(),
             custom_nnue: None,
             custom_book: None,
+            custom_tb: None,
             book_nonce: 0,
             lmr_table,
             config,
@@ -571,6 +573,45 @@ impl SearchEngine {
         let book = OpeningBook::from_binary_bytes(bytes)?;
         self.custom_book = Some(Arc::new(book));
         Ok(())
+    }
+
+    /// Loads `.xqtb` endgame tablebase file(s) from a file or directory path.
+    pub fn load_tablebase_path(&mut self, path: &str) -> Result<(), String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<empty>") {
+            self.custom_tb = None;
+            return Ok(());
+        }
+        let tb = crate::tb::Tablebase::load_path(trimmed)?;
+        self.custom_tb = Some(Arc::new(tb));
+        Ok(())
+    }
+
+    /// Loads a `.xqtb` endgame tablebase shard directly from an in-memory buffer.
+    pub fn load_tablebase_bytes(&mut self, bytes: Arc<[u8]>) -> Result<(), String> {
+        let tb = crate::tb::Tablebase::from_bytes(bytes)?;
+        self.custom_tb = Some(Arc::new(tb));
+        Ok(())
+    }
+
+    /// Authenticates and decrypts a `.xqpack` v1 container strictly in memory (zero temp files)
+    /// and loads the underlying NNUE, Book, or Tablebase asset directly into this engine.
+    pub fn load_xqpack_bytes(
+        &mut self,
+        pack_bytes: &[u8],
+        key: &[u8; 32],
+    ) -> Result<crate::pack::PackAssetKind, String> {
+        let (hdr, plain) = crate::pack::unpack_asset(pack_bytes, key)?;
+        match hdr.asset_kind {
+            crate::pack::PackAssetKind::Nnue => self.load_nnue_bytes(plain.as_slice())?,
+            crate::pack::PackAssetKind::Book => {
+                self.load_book_bytes(Arc::from(plain.as_slice()))?
+            }
+            crate::pack::PackAssetKind::Tablebase => {
+                self.load_tablebase_bytes(Arc::from(plain.as_slice()))?
+            }
+        }
+        Ok(hdr.asset_kind)
     }
 
     /// Evaluates `pos` in centipawns from `pos.side`'s perspective using the engine's active
@@ -665,6 +706,43 @@ impl SearchEngine {
         }
         if root_moves.len == 0 {
             root_moves = all_root_moves;
+        }
+
+        // Root Endgame Tablebase (.xqtb) exact probe
+        if let Some(tb) = self.custom_tb.as_deref() {
+            if limits.searchmoves.is_empty()
+                && !limits.infinite
+                && !limits.ponder
+                && !self.config.limit_strength
+            {
+                if let Some(hit) = tb.probe(pos) {
+                    if let Some(bm) = hit.bestmove {
+                        if root_moves.as_slice().iter().any(|m| m.same_coords(bm)) {
+                            let score_cp = hit.wdl.to_score(0);
+                            let line = SearchLine {
+                                multipv: 1,
+                                depth: 1,
+                                seldepth: 1,
+                                score_cp,
+                                mate_in: None,
+                                wdl: compute_wdl(score_cp, None, pos.phase),
+                                nodes: 1,
+                                nps: 1000,
+                                hashfull: self.tt.hashfull(),
+                                time_ms: 0,
+                                pv: vec![bm],
+                            };
+                            on_line(&line);
+                            return SearchOutcome {
+                                bestmove: bm,
+                                ponder: None,
+                                lines: vec![line],
+                                nodes: 1,
+                            };
+                        }
+                    }
+                }
+            }
         }
 
         if self.config.own_book
@@ -2123,6 +2201,7 @@ impl<'a> SearchWorker<'a> {
             }
 
             legal_count += 1;
+            self.tt.prefetch(pos.hash);
             self.prev_moves[ply] = Some((moved_piece.index(), mv.to_sq().index()));
             self.push_nnue_move(ply, moved_piece, mv.from_sq(), mv.to_sq(), undo.captured);
             let new_depth = depth - 1 + extension;
@@ -2280,6 +2359,12 @@ impl<'a> SearchWorker<'a> {
                                 threats,
                                 bonus,
                             );
+                            self.heuristics.update_low_ply_history(
+                                ply,
+                                moved_piece.index(),
+                                mv.to_sq().index(),
+                                bonus,
+                            );
                             for q in 0..(quiet_len.saturating_sub(1)) {
                                 self.heuristics.update_quiet_history(
                                     prev_info,
@@ -2289,6 +2374,12 @@ impl<'a> SearchWorker<'a> {
                                     quiet_froms[q],
                                     quiet_tried[q].to_sq().index(),
                                     threats,
+                                    -bonus,
+                                );
+                                self.heuristics.update_low_ply_history(
+                                    ply,
+                                    quiet_pieces[q],
+                                    quiet_tried[q].to_sq().index(),
                                     -bonus,
                                 );
                             }

@@ -42,7 +42,7 @@ unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> Result<&'a str, &'static 
 
 #[no_mangle]
 pub extern "C" fn xiangqix_wasm_abi_version() -> u32 {
-    2
+    3
 }
 
 #[no_mangle]
@@ -111,6 +111,33 @@ pub unsafe extern "C" fn xiangqix_wasm_load_book_bytes(ptr: *const u8, len: usiz
     SESSION.with(|cell| {
         let mut s = cell.borrow_mut();
         if s.apply_option(EngineOptionUpdate::BookBytes(owned)).is_ok() {
+            0
+        } else {
+            -6
+        }
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must point to `.xqpack` v1 bytes; `key_ptr` must point to 32 key bytes.
+#[no_mangle]
+pub unsafe extern "C" fn xiangqix_wasm_load_pack_bytes(
+    ptr: *const u8,
+    len: usize,
+    key_ptr: *const u8,
+) -> i32 {
+    if ptr.is_null() || len == 0 || key_ptr.is_null() {
+        return -1;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    let key_slice = std::slice::from_raw_parts(key_ptr, 32);
+    let key: [u8; 32] = key_slice.try_into().unwrap();
+    let owned: Arc<[u8]> = Arc::from(slice);
+    SESSION.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.apply_option(EngineOptionUpdate::LoadPackBytes { data: owned, key })
+            .is_ok()
+        {
             0
         } else {
             -6

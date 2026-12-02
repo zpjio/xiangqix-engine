@@ -59,6 +59,11 @@ fn print_help() {
     println!("  xiangqix-engine explain [--fen <fen>] [--move <uci>] [--depth D] [--evalfile <net.xqnn>] [--json]");
     println!("  xiangqix-engine book-build --in <lines.txt> --out <book.xqbook>");
     println!("  xiangqix-engine book-probe [--book <book.xqbook>] [--fen <fen>]");
+    println!("  xiangqix-engine pack-build --kind nnue|book|tb --in <raw> --out <asset.xqpack> --key-hex <64hex> [--key-id N]");
+    println!("  xiangqix-engine pack-inspect --in <asset.xqpack>");
+    println!(
+        "  xiangqix-engine pack-dual --big <big.xqnn> --small <small.xqnn> --out <dual_v4.xqnn>"
+    );
     println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--openings <path.epd>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
     println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--openings <path.epd>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
     println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--openings <path.epd>] [--evalfile <net.xqnn>] [--out <file>]");
@@ -408,6 +413,141 @@ fn main() -> ExitCode {
                     println!("{} ({}) weight={}", e.mv.to_uci(), zh, e.weight);
                 }
             }
+        }
+        Some("pack-build") => {
+            let Some(kind_s) = parse_flag(&args[1..], "--kind") else {
+                eprintln!("error: missing --kind nnue|book|tb");
+                return ExitCode::FAILURE;
+            };
+            let Some(input) = parse_flag(&args[1..], "--in") else {
+                eprintln!("error: missing --in <raw_file>");
+                return ExitCode::FAILURE;
+            };
+            let Some(output) = parse_flag(&args[1..], "--out") else {
+                eprintln!("error: missing --out <asset.xqpack>");
+                return ExitCode::FAILURE;
+            };
+            let Some(key_hex) = parse_flag(&args[1..], "--key-hex") else {
+                eprintln!("error: missing --key-hex <64-char hex key>");
+                return ExitCode::FAILURE;
+            };
+            let key_id = parse_flag(&args[1..], "--key-id")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let kind = match xiangqix_engine::PackAssetKind::parse_str(&kind_s) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let key = match xiangqix_engine::parse_key_hex(&key_hex) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let raw = match std::fs::read(&input) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: failed to read '{input}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+            nonce[8..12].copy_from_slice(&key_id.to_le_bytes());
+            let packed = xiangqix_engine::pack_asset(kind, key_id, &key, &nonce, &raw);
+            if let Err(e) = std::fs::write(&output, &packed) {
+                eprintln!("error: failed to write '{output}': {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "packed '{}' ({} bytes) -> '{}' ({} bytes, kind={}, key_id={})",
+                input,
+                raw.len(),
+                output,
+                packed.len(),
+                kind.name(),
+                key_id
+            );
+        }
+        Some("pack-inspect") => {
+            let Some(input) = parse_flag(&args[1..], "--in") else {
+                eprintln!("error: missing --in <asset.xqpack>");
+                return ExitCode::FAILURE;
+            };
+            let bytes = match std::fs::read(&input) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: failed to read '{input}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match xiangqix_engine::inspect_pack_header(&bytes) {
+                Ok(h) => println!(
+                    "xqpack v{} kind={} key_id={} plain_len={} flags={}",
+                    h.version,
+                    h.asset_kind.name(),
+                    h.key_id,
+                    h.plain_len,
+                    h.flags
+                ),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Some("pack-dual") => {
+            let Some(big_path) = parse_flag(&args[1..], "--big") else {
+                eprintln!("error: missing --big <big.xqnn>");
+                return ExitCode::FAILURE;
+            };
+            let Some(small_path) = parse_flag(&args[1..], "--small") else {
+                eprintln!("error: missing --small <small.xqnn>");
+                return ExitCode::FAILURE;
+            };
+            let Some(out_path) = parse_flag(&args[1..], "--out") else {
+                eprintln!("error: missing --out <dual_v4.xqnn>");
+                return ExitCode::FAILURE;
+            };
+            let big = match xiangqix_engine::NnueWeights::load_from_file(&big_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let small = match xiangqix_engine::NnueWeights::load_from_file(&small_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let dual = match xiangqix_engine::NnueWeights::pack_dual(big, small) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = dual.save_to_file(&out_path) {
+                eprintln!("error: failed to save '{out_path}': {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "packed Dual-Net v4 '{}' (big L1={}, small L1={})",
+                out_path,
+                dual.l1_size,
+                dual.small_net().map_or(0, |s| s.l1_size)
+            );
         }
         _ => {
             uci::run_stdio();

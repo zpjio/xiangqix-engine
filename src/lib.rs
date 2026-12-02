@@ -13,8 +13,12 @@ pub mod host;
 pub mod matchplay;
 pub mod movegen;
 pub mod notation;
+pub mod openings;
+pub mod pack;
 pub mod position;
+pub mod rules_adjudication;
 pub mod search;
+pub mod tb;
 pub mod tt;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tuning;
@@ -40,11 +44,16 @@ pub use explain::{
 pub use host::{EmbeddedEngineHost, SearchHandle};
 pub use host::{EngineOptionUpdate, LocalEngineSession};
 pub use notation::{move_to_chinese, parse_chinese_move};
+pub use openings::{identify_opening, identify_opening_from_moves};
+pub use pack::{
+    inspect_pack_header, pack_asset, parse_key_hex, unpack_asset, PackAssetKind, PackHeader,
+};
 pub use position::{Position, START_FEN};
 pub use search::{
     HumanProfile, MonotonicClock, SearchConfig, SearchEngine, SearchLimits, SearchLine,
     SearchOutcome, XiangqiGrade,
 };
+pub use tb::{Tablebase, TbProbeResult, TbWdl};
 pub use types::{Color, Move, Piece, PieceKind, Square};
 
 use std::sync::atomic::AtomicBool;

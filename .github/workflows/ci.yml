@@ -78,3 +78,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --verbose
+      - run: cargo test --test xiangqi_rules_2020 --verbose

@@ -31,6 +31,9 @@ pub enum EngineOptionUpdate {
     BookFile(String),
     BookBytes(Arc<[u8]>),
     BookVariety(u8),
+    TablebasePath(String),
+    TablebaseBytes(Arc<[u8]>),
+    LoadPackBytes { data: Arc<[u8]>, key: [u8; 32] },
     Contempt(i32),
     ShowWdl(bool),
     ClearHash,
@@ -59,6 +62,11 @@ fn apply_option_to_engine(
         EngineOptionUpdate::BookFile(path) => engine.load_book_file(&path)?,
         EngineOptionUpdate::BookBytes(bytes) => engine.load_book_bytes(bytes)?,
         EngineOptionUpdate::BookVariety(v) => engine.config.book_variety = v.min(100),
+        EngineOptionUpdate::TablebasePath(path) => engine.load_tablebase_path(&path)?,
+        EngineOptionUpdate::TablebaseBytes(bytes) => engine.load_tablebase_bytes(bytes)?,
+        EngineOptionUpdate::LoadPackBytes { data, key } => {
+            engine.load_xqpack_bytes(&data, &key)?;
+        }
         EngineOptionUpdate::Contempt(c) => engine.config.contempt = c.clamp(-100, 100),
         EngineOptionUpdate::ShowWdl(flag) => engine.config.show_wdl = flag,
         EngineOptionUpdate::ClearHash => engine.clear_hash(),

@@ -197,8 +197,9 @@ jobs:
           cargo build --release --lib --target wasm32-unknown-unknown
           WASM_FILE="target/wasm32-unknown-unknown/release/xiangqix_engine.wasm"
           test "$(wc -c < "$WASM_FILE")" -gt 10000
-          mkdir -p dist/wasm
+          mkdir -p dist/wasm/sdk
           cp "$WASM_FILE" dist/wasm/
+          cp sdk/web/xiangqix_engine_worker.ts dist/wasm/sdk/
           tar -C dist/wasm -czf dist/xiangqix-engine-wasm32-simd128.tar.gz .
       - uses: actions/upload-artifact@v4
         with:

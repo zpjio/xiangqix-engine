@@ -15,11 +15,16 @@ static void on_info(const XiangqiSearchInfo *info, void *user_data) {
 
 int main(void) {
     assert(xiangqix_engine_abi_version() == XQ_ABI_VERSION);
+    assert(XQ_ABI_VERSION == 3);
     const char *ver = xiangqix_engine_version();
     assert(ver != NULL && strlen(ver) >= 5);
 
     XiangqiEngineHandle *h = xiangqix_engine_create(8, 1);
     assert(h != NULL);
+
+    /* ABI v3: tablebase & xqpack null/invalid argument checks */
+    assert(xiangqix_engine_set_tablebase_path(h, "/nonexistent/path/to/endgame.xqtb") != XQ_OK);
+    assert(xiangqix_engine_load_pack_bytes(h, NULL, 0, NULL) == XQ_ERR_NULL_PTR);
 
     assert(xiangqix_engine_set_option(h, "Use NNUE", "false") == XQ_OK);
     assert(xiangqix_engine_set_limit_strength(h, 1, 1450) == XQ_OK);
@@ -44,6 +49,7 @@ int main(void) {
     assert(json_buf != NULL);
     assert(xiangqix_engine_explain_position_json(h, json_buf, req, &req) == XQ_OK);
     assert(strstr(json_buf, "\"motifs\":[") != NULL);
+    assert(strstr(json_buf, "\"openingNameZh\":") != NULL);
     free(json_buf);
 
     size_t rev_req = 0;

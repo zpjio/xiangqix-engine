@@ -803,8 +803,10 @@ impl Position {
                     return match (us_all_checks, opp_all_checks) {
                         (false, true) => RepetitionKind::PerpetualCheckBy(us.opposite()),
                         (true, false) => RepetitionKind::PerpetualCheckBy(us),
-                        (false, false) => self.detect_perpetual_chase(i),
                         (true, true) => RepetitionKind::Draw,
+                        (false, false) => {
+                            crate::rules_adjudication::adjudicate_repetition_cycle(self, i)
+                        }
                     };
                 }
             }
@@ -813,7 +815,7 @@ impl Position {
     }
 
     #[inline]
-    fn clone_board_only(&self) -> Self {
+    pub(crate) fn clone_board_only_pub(&self) -> Self {
         Self {
             bb_pieces: self.bb_pieces,
             bb_colors: self.bb_colors,
@@ -834,6 +836,11 @@ impl Position {
             phase: self.phase,
             history: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn move_piece_board_only_pub(&mut self, from: Square, to: Square, piece: Piece) {
+        self.move_piece_board_only(from, to, piece);
     }
 
     #[inline]
@@ -893,123 +900,6 @@ impl Position {
             self.restore_board_piece(to, cap);
         }
         res
-    }
-
-    fn threatened_enemy_ids(&mut self, ids: &[u8; NUM_SQUARES], attacker_color: Color) -> u32 {
-        let opp = attacker_color.opposite();
-        let opp_king = Piece::new(opp, PieceKind::King);
-        let opp_pawn = Piece::new(opp, PieceKind::Pawn);
-        let our_king = Piece::new(attacker_color, PieceKind::King);
-        let our_pawn = Piece::new(attacker_color, PieceKind::Pawn);
-
-        let mut targets = self.bb_colors[opp.index()] & !self.bb_pieces[opp_king.index()];
-        let uncrossed_pawns = self.bb_pieces[opp_pawn.index()]
-            & match opp {
-                Color::Red => crate::bitboard::RED_HALF,
-                Color::Black => crate::bitboard::BLACK_HALF,
-            };
-        targets &= !uncrossed_pawns;
-
-        let eligible_attackers =
-            self.occ & !(self.bb_pieces[our_king.index()] | self.bb_pieces[our_pawn.index()]);
-
-        let mut all_mask = 0u32;
-
-        for t in targets {
-            let id = ids[t.index()];
-            if id == 0 {
-                continue;
-            }
-            if self.piece_at(t).is_none() {
-                continue;
-            }
-            let bit = 1u32 << (id - 1);
-            let atts = crate::search::see::attackers_to(
-                self,
-                t,
-                self.occ,
-                self.occ_file,
-                attacker_color,
-                eligible_attackers,
-            );
-            if atts.is_empty() {
-                continue;
-            }
-
-            for from in atts {
-                let cap_mv = Move::new(from, t, true);
-                if !self.is_legal_pseudo_move(cap_mv) {
-                    continue;
-                }
-                if crate::search::see::see_ge(self, cap_mv, 1) {
-                    all_mask |= bit;
-                    break;
-                }
-            }
-        }
-
-        all_mask
-    }
-
-    fn detect_perpetual_chase(&self, cycle_start: usize) -> RepetitionKind {
-        let len = self.history.len();
-        if cycle_start >= len {
-            return RepetitionKind::Draw;
-        }
-        let mut sim = self.clone_board_only();
-        for entry in self.history[cycle_start..len].iter().rev() {
-            if entry.mv.is_none() || entry.is_capture {
-                return RepetitionKind::Draw;
-            }
-            sim.side = entry.mover;
-            sim.move_piece_board_only(entry.mv.to_sq(), entry.mv.from_sq(), entry.moved);
-        }
-
-        let mut ids = [0u8; NUM_SQUARES];
-        let mut next_id = 1u8;
-        for (sq_idx, slot) in sim.board.iter().enumerate() {
-            if slot.is_some() && next_id <= 32 {
-                ids[sq_idx] = next_id;
-                next_id += 1;
-            }
-        }
-
-        let mut chased = [u32::MAX; 2];
-        let mut had_non_check = [false; 2];
-
-        for entry in &self.history[cycle_start..len] {
-            let mover = entry.mover;
-            let mv = entry.mv;
-            let from = mv.from_sq();
-            let to = mv.to_sq();
-
-            if entry.gave_check {
-                sim.move_piece_board_only(from, to, entry.moved);
-                sim.side = mover.opposite();
-                ids[to.index()] = ids[from.index()];
-                ids[from.index()] = 0;
-                continue;
-            }
-
-            let before_mask = sim.threatened_enemy_ids(&ids, mover);
-            sim.move_piece_board_only(from, to, entry.moved);
-            sim.side = mover.opposite();
-            ids[to.index()] = ids[from.index()];
-            ids[from.index()] = 0;
-
-            let after_mask = sim.threatened_enemy_ids(&ids, mover);
-            let chased_this_ply = after_mask & !before_mask;
-            had_non_check[mover.index()] = true;
-            chased[mover.index()] &= chased_this_ply;
-        }
-
-        let red_foul = had_non_check[Color::Red.index()] && chased[Color::Red.index()] != 0;
-        let black_foul = had_non_check[Color::Black.index()] && chased[Color::Black.index()] != 0;
-        match (red_foul, black_foul) {
-            (true, false) => RepetitionKind::PerpetualChaseBy(Color::Red),
-            (false, true) => RepetitionKind::PerpetualChaseBy(Color::Black),
-            _ => RepetitionKind::Draw,
-        }
     }
 
     /// Applies a 4-char UCI move string (like `h2e2`) if legal.

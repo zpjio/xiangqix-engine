@@ -17,7 +17,7 @@ pub const NUM_OUTPUT_BUCKETS: usize = 8;
 pub const FEATURES_PER_BUCKET: usize = NUM_PIECES * NUM_SQUARES; // 14 * 90 = 1260
 pub const NUM_FEATURES: usize = NUM_BUCKETS * FEATURES_PER_BUCKET; // 6 * 1260 = 7560
 pub const L1_SIZE: usize = 256;
-pub const MAX_L1_SIZE: usize = 512;
+pub const MAX_L1_SIZE: usize = 1024;
 pub const SUPPORTED_L1_SIZES: [usize; 3] = [256, 384, 512];
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
@@ -26,12 +26,16 @@ pub const XQNN_MAGIC: &[u8; 4] = b"XQNN";
 pub const XQNN_VERSION: u32 = 1;
 pub const XQNN_VERSION_V2: u32 = 2;
 pub const XQNN_VERSION_V3: u32 = 3;
+pub const XQNN_VERSION_V4: u32 = 4;
+pub const XQNN_V4_FLAG_HAS_SMALL_NET: u32 = 1 << 24;
+pub const DUAL_NET_LAZY_THRESHOLD: i32 = 260;
 pub const V2_L2_OUT: usize = 16;
 pub const V2_L3_IN: usize = V2_L2_OUT * 2;
 pub const V3_L2_SIZES: [usize; 2] = [16, 32];
 pub const MAX_V2_L2_OUT: usize = 32;
 pub const MAX_V2_L3_IN: usize = MAX_V2_L2_OUT * 2;
 pub const V2_L1_SIZES: [usize; 2] = [384, 512];
+pub const V4_L1_SIZES: [usize; 6] = [128, 256, 384, 512, 768, 1024];
 pub const V2_PW_SCALE: i32 = (QA * QA) >> 9; // 127
 pub const V2_OUT_SCALE: i32 = V2_PW_SCALE * QB; // 127 * 64 = 8128
 pub const V2_MAX_STEPS_16: usize = MAX_L1_SIZE / 16;
@@ -246,9 +250,12 @@ impl NnueAccumulator {
         weights: &NnueWeights,
     ) {
         match weights.l1_size {
+            128 => self.refresh_perspective_n::<128>(pos, perspective, weights),
             256 => self.refresh_perspective_n::<256>(pos, perspective, weights),
             384 => self.refresh_perspective_n::<384>(pos, perspective, weights),
             512 => self.refresh_perspective_n::<512>(pos, perspective, weights),
+            768 => self.refresh_perspective_n::<768>(pos, perspective, weights),
+            1024 => self.refresh_perspective_n::<1024>(pos, perspective, weights),
             other => panic!("unsupported l1_size: {other}"),
         }
     }
@@ -326,9 +333,12 @@ impl NnueAccumulator {
         finny: &mut FinnyTable,
     ) {
         match weights.l1_size {
+            128 => self.refresh_perspective_cached_n::<128>(pos, perspective, weights, finny),
             256 => self.refresh_perspective_cached_n::<256>(pos, perspective, weights, finny),
             384 => self.refresh_perspective_cached_n::<384>(pos, perspective, weights, finny),
             512 => self.refresh_perspective_cached_n::<512>(pos, perspective, weights, finny),
+            768 => self.refresh_perspective_cached_n::<768>(pos, perspective, weights, finny),
+            1024 => self.refresh_perspective_cached_n::<1024>(pos, perspective, weights, finny),
             other => panic!("unsupported l1_size: {other}"),
         }
     }
@@ -410,6 +420,9 @@ impl NnueAccumulator {
         weights: &NnueWeights,
     ) {
         match weights.l1_size {
+            128 => self.apply_non_king_delta_perspective_n::<128>(
+                prev, persp, moved, from, to, captured, weights,
+            ),
             256 => self.apply_non_king_delta_perspective_n::<256>(
                 prev, persp, moved, from, to, captured, weights,
             ),
@@ -417,6 +430,12 @@ impl NnueAccumulator {
                 prev, persp, moved, from, to, captured, weights,
             ),
             512 => self.apply_non_king_delta_perspective_n::<512>(
+                prev, persp, moved, from, to, captured, weights,
+            ),
+            768 => self.apply_non_king_delta_perspective_n::<768>(
+                prev, persp, moved, from, to, captured, weights,
+            ),
+            1024 => self.apply_non_king_delta_perspective_n::<1024>(
                 prev, persp, moved, from, to, captured, weights,
             ),
             other => panic!("unsupported l1_size: {other}"),
@@ -551,6 +570,8 @@ pub struct NnueWeights {
     pub l2_them: [[i16; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
     pub l2_bias: [i32; NUM_OUTPUT_BUCKETS],
     pub v2_head: Option<Box<NnueV2Head>>,
+    /// Optional embedded fast small network (`L1=128`) for `.xqnn` v4 Dual-Net lazy gating.
+    pub small_net: Option<Box<NnueWeights>>,
 }
 
 impl NnueWeights {
@@ -589,6 +610,7 @@ impl NnueWeights {
             l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
             l2_bias: [0; NUM_OUTPUT_BUCKETS],
             v2_head: None,
+            small_net: None,
         }
     }
 
@@ -617,6 +639,7 @@ impl NnueWeights {
             l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
             l2_bias: [0; NUM_OUTPUT_BUCKETS],
             v2_head: Some(NnueV2Head::zeroed_box(V2_L2_OUT)),
+            small_net: None,
         }
     }
 
@@ -645,7 +668,71 @@ impl NnueWeights {
             l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
             l2_bias: [0; NUM_OUTPUT_BUCKETS],
             v2_head: Some(NnueV2Head::zeroed_box(l2_out)),
+            small_net: None,
         }
+    }
+
+    /// Creates zero-initialized `.xqnn` v4 weights for `l1_size ∈ {128, 256, 384, 512, 768, 1024}`
+    /// and `l2_out ∈ {16, 32}` (supporting standalone BigNet, standalone SmallNet, or Dual-Net).
+    pub fn new_zeroed_v4(l1_size: usize, l2_out: usize) -> Self {
+        assert!(
+            V4_L1_SIZES.contains(&l1_size),
+            "unsupported .xqnn v4 l1_size {l1_size}, expected one of {V4_L1_SIZES:?}"
+        );
+        assert!(
+            V3_L2_SIZES.contains(&l2_out),
+            "unsupported .xqnn v4 l2_out {l2_out}, expected one of {V3_L2_SIZES:?}"
+        );
+        Self {
+            version: XQNN_VERSION_V4,
+            l1_size,
+            qa: QA,
+            qb: QB,
+            eval_scale: EVAL_SCALE,
+            l2_fits_i32: true,
+            has_simd_dot: hardware_simd_dot_supported(),
+            l1_bias: [0; MAX_L1_SIZE],
+            l1_weights: Self::alloc_zero_l1_weights(),
+            psqt_weights: Some(Self::alloc_zero_psqt_weights()),
+            l2_us: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
+            l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
+            l2_bias: [0; NUM_OUTPUT_BUCKETS],
+            v2_head: Some(NnueV2Head::zeroed_box(l2_out)),
+            small_net: None,
+        }
+    }
+
+    /// Creates a deterministic `.xqnn` v4 test network (`l1_size ∈ V4_L1_SIZES`, `l2_out ∈ {16, 32}`).
+    pub fn new_deterministic_test_v4(l1_size: usize, l2_out: usize) -> Self {
+        let mut w = Self::new_zeroed_v4(l1_size, l2_out);
+        Self::populate_deterministic_deep(&mut w, 0x6000_0000_0000_0004 ^ ((l2_out as u64) << 16));
+        w
+    }
+
+    /// Packs a `BigNet` and `SmallNet` into a single `.xqnn` v4 Dual-Net container.
+    pub fn pack_dual(mut big: Self, small: Self) -> Result<Self, String> {
+        if big.v2_head.is_none() || big.psqt_weights.is_none() {
+            return Err("Dual-Net big network must be a deep PSQT network (v3/v4)".into());
+        }
+        if small.v2_head.is_none() || small.psqt_weights.is_none() {
+            return Err("Dual-Net small network must be a deep PSQT network (v3/v4)".into());
+        }
+        if small.small_net.is_some() {
+            return Err("nested Dual-Net small networks are not allowed".into());
+        }
+        big.version = XQNN_VERSION_V4;
+        big.small_net = Some(Box::new(small));
+        Ok(big)
+    }
+
+    #[inline]
+    pub fn has_small_net(&self) -> bool {
+        self.small_net.is_some()
+    }
+
+    #[inline]
+    pub fn small_net(&self) -> Option<&NnueWeights> {
+        self.small_net.as_deref()
     }
 
     fn populate_deterministic_deep(w: &mut Self, seed_tag: u64) {
@@ -779,6 +866,58 @@ impl NnueWeights {
                 0
             };
             return match (self.l1_size, head.l2_out) {
+                (128, 16) => forward_deep_n::<128, 16>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (128, 32) => forward_deep_n::<128, 32>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (256, 16) => forward_deep_n::<256, 16>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (256, 32) => forward_deep_n::<256, 32>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
                 (384, 16) => forward_deep_n::<384, 16>(
                     us_acc,
                     them_acc,
@@ -831,7 +970,59 @@ impl NnueWeights {
                     self.eval_scale,
                     self.has_simd_dot,
                 ),
-                (l1, l2) => panic!("unsupported .xqnn v2/v3 shape: l1_size={l1}, l2_out={l2}"),
+                (768, 16) => forward_deep_n::<768, 16>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (768, 32) => forward_deep_n::<768, 32>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (1024, 16) => forward_deep_n::<1024, 16>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (1024, 32) => forward_deep_n::<1024, 32>(
+                    us_acc,
+                    them_acc,
+                    &head.l2_weights[ob],
+                    &head.l2_packed_sdot[ob],
+                    &head.l2_bias[ob],
+                    &head.l3_weights[ob],
+                    head.l3_bias[ob],
+                    psqt_term,
+                    self.qa,
+                    self.eval_scale,
+                    self.has_simd_dot,
+                ),
+                (l1, l2) => panic!("unsupported .xqnn v2/v3/v4 shape: l1_size={l1}, l2_out={l2}"),
             };
         }
         match self.l1_size {
@@ -873,25 +1064,51 @@ impl NnueWeights {
     }
 
     /// Computes a full accumulator refresh and evaluates `pos` in centipawns.
+    /// When a `.xqnn` v4 Dual-Net (`small_net`) is embedded, applies fast lazy gating on clearly
+    /// decisive positions (`|small_cp| >= DUAL_NET_LAZY_THRESHOLD`).
     pub fn evaluate_position(&self, pos: &Position) -> i32 {
+        if let Some(small) = self.small_net.as_deref() {
+            let small_cp = small.evaluate_position_big_only(pos);
+            if small_cp.abs() >= DUAL_NET_LAZY_THRESHOLD {
+                return small_cp;
+            }
+        }
+        self.evaluate_position_big_only(pos)
+    }
+
+    /// Evaluates `pos` directly through this network's main accumulator (bypassing Dual-Net shortcut).
+    pub fn evaluate_position_big_only(&self, pos: &Position) -> i32 {
         let mut acc = NnueAccumulator::zeroed();
         acc.refresh(pos, self);
         self.evaluate_accumulator(&acc, pos.side, pos.occ.count() as usize)
     }
 
-    /// Serializes the quantized network into `.xqnn` v1, v2, or v3 with FNV-1a checksum.
+    /// Serializes the quantized network into `.xqnn` v1, v2, v3, or v4 (with optional Dual-Net SmallNet) + FNV-1a checksum.
     pub fn to_bytes(&self) -> Vec<u8> {
         let l1 = self.l1_size;
         let is_v2 = self.version == XQNN_VERSION_V2;
         let is_v3 = self.version == XQNN_VERSION_V3;
-        let (cap, out_field) = if is_v3 {
+        let is_v4 = self.version == XQNN_VERSION_V4;
+        let has_psqt = is_v3 || is_v4;
+        let small_bytes_opt = if is_v4 {
+            self.small_net.as_deref().map(NnueWeights::to_bytes)
+        } else {
+            None
+        };
+        let (cap, out_field) = if has_psqt {
             let head = self
                 .v2_head
                 .as_ref()
-                .expect("v3 NnueWeights must carry v2_head");
+                .expect("v3/v4 NnueWeights must carry v2_head");
+            let flag_bit = if small_bytes_opt.is_some() {
+                XQNN_V4_FLAG_HAS_SMALL_NET
+            } else {
+                0
+            };
+            let extra = small_bytes_opt.as_ref().map_or(0, |b| 4 + b.len());
             (
-                xqnn_v3_file_len(l1, head.l2_out),
-                (NUM_OUTPUT_BUCKETS | (head.l2_out << 16)) as u32,
+                xqnn_v3_file_len(l1, head.l2_out) + extra,
+                ((NUM_OUTPUT_BUCKETS | (head.l2_out << 16)) as u32) | flag_bit,
             )
         } else if is_v2 {
             (xqnn_v2_file_len(l1), NUM_OUTPUT_BUCKETS as u32)
@@ -917,12 +1134,12 @@ impl NnueWeights {
                 buf.extend_from_slice(&w.to_le_bytes());
             }
         }
-        if is_v2 || is_v3 {
-            if is_v3 {
+        if is_v2 || has_psqt {
+            if has_psqt {
                 let psqt = self
                     .psqt_weights
                     .as_deref()
-                    .expect("v3 NnueWeights must carry psqt_weights");
+                    .expect("v3/v4 NnueWeights must carry psqt_weights");
                 for row in psqt.iter() {
                     for &w in row {
                         buf.extend_from_slice(&w.to_le_bytes());
@@ -954,6 +1171,10 @@ impl NnueWeights {
             }
             for &b in &head.l3_bias {
                 buf.extend_from_slice(&b.to_le_bytes());
+            }
+            if let Some(sb) = small_bytes_opt {
+                buf.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&sb);
             }
         } else {
             for row in &self.l2_us {
@@ -1078,11 +1299,15 @@ impl NnueWeights {
                 l2_them,
                 l2_bias,
                 v2_head: None,
+                small_net: None,
             })
-        } else if ver == XQNN_VERSION_V2 || ver == XQNN_VERSION_V3 {
+        } else if ver == XQNN_VERSION_V2 || ver == XQNN_VERSION_V3 || ver == XQNN_VERSION_V4 {
             let is_v3 = ver == XQNN_VERSION_V3;
-            let l2_out = if is_v3 {
-                (raw_ob >> 16) as usize
+            let is_v4 = ver == XQNN_VERSION_V4;
+            let has_psqt = is_v3 || is_v4;
+            let has_small_net = is_v4 && (raw_ob & XQNN_V4_FLAG_HAS_SMALL_NET) != 0;
+            let l2_out = if has_psqt {
+                ((raw_ob >> 16) & 0xFF) as usize
             } else {
                 if raw_ob as usize != NUM_OUTPUT_BUCKETS {
                     return Err(format!(
@@ -1091,9 +1316,14 @@ impl NnueWeights {
                 }
                 V2_L2_OUT
             };
+            let valid_l1 = if is_v4 {
+                V4_L1_SIZES.contains(&l1)
+            } else {
+                V2_L1_SIZES.contains(&l1)
+            };
             if buckets != NUM_BUCKETS
                 || nf != NUM_FEATURES
-                || !V2_L1_SIZES.contains(&l1)
+                || !valid_l1
                 || out_buckets != NUM_OUTPUT_BUCKETS
                 || !V3_L2_SIZES.contains(&l2_out)
                 || qa != QA
@@ -1104,14 +1334,21 @@ impl NnueWeights {
                     "incompatible .xqnn v{ver} architecture: buckets={buckets} features={nf} l1={l1} out={out_buckets} l2={l2_out} qa={qa} qb={qb} scale={eval_scale}"
                 ));
             }
-            let expected_len = if is_v3 {
+            let base_len = if has_psqt {
                 xqnn_v3_file_len(l1, l2_out)
             } else {
                 xqnn_v2_file_len(l1)
             };
-            if bytes.len() != expected_len {
+            if has_small_net {
+                if bytes.len() < base_len + 4 {
+                    return Err(format!(
+                        "truncated .xqnn v4 Dual-Net payload: got {} bytes",
+                        bytes.len()
+                    ));
+                }
+            } else if bytes.len() != base_len {
                 return Err(format!(
-                    "invalid .xqnn size for l1={l1} l2={l2_out}: expected {expected_len} (v{ver}) bytes, got {}",
+                    "invalid .xqnn size for l1={l1} l2={l2_out}: expected {base_len} (v{ver}) bytes, got {}",
                     bytes.len()
                 ));
             }
@@ -1127,7 +1364,7 @@ impl NnueWeights {
                     *dst = read_i16_at(bytes, &mut offset);
                 }
             }
-            let psqt_weights = if is_v3 {
+            let psqt_weights = if has_psqt {
                 let mut pw = Self::alloc_zero_psqt_weights();
                 for row in pw.iter_mut() {
                     for dst in row.iter_mut() {
@@ -1164,6 +1401,24 @@ impl NnueWeights {
             }
             head.pack_sdot(l1);
 
+            let small_net = if has_small_net {
+                let small_len = read_i32_at(bytes, &mut offset) as u32 as usize;
+                let payload_end = bytes.len() - XQNN_CHECKSUM_LEN;
+                if offset.checked_add(small_len) != Some(payload_end) {
+                    return Err(format!(
+                        "invalid .xqnn v4 embedded SmallNet length {small_len} (remaining {})",
+                        payload_end.saturating_sub(offset)
+                    ));
+                }
+                let sn = Self::from_bytes(&bytes[offset..offset + small_len])?;
+                if sn.small_net.is_some() {
+                    return Err("nested Dual-Net small networks are not allowed".into());
+                }
+                Some(Box::new(sn))
+            } else {
+                None
+            };
+
             Ok(Self {
                 version: ver,
                 l1_size: l1,
@@ -1179,6 +1434,7 @@ impl NnueWeights {
                 l2_them: [[0; MAX_L1_SIZE]; NUM_OUTPUT_BUCKETS],
                 l2_bias: [0; NUM_OUTPUT_BUCKETS],
                 v2_head: Some(head),
+                small_net,
             })
         } else {
             Err(format!("unsupported .xqnn version: {ver}"))
@@ -2662,15 +2918,17 @@ unsafe fn forward_deep_avx2_n<const N: usize, const L2: usize>(
         let mut k = 0;
         while k < N {
             let p = _mm256_loadu_si256(p_ptr.add(k).cast::<__m256i>());
-            let m0 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w0.add(k).cast::<__m256i>()));
-            let m1 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w1.add(k).cast::<__m256i>()));
-            let m2 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w2.add(k).cast::<__m256i>()));
-            let m3 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w3.add(k).cast::<__m256i>()));
+            if _mm256_testz_si256(p, p) == 0 {
+                let m0 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w0.add(k).cast::<__m256i>()));
+                let m1 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w1.add(k).cast::<__m256i>()));
+                let m2 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w2.add(k).cast::<__m256i>()));
+                let m3 = _mm256_maddubs_epi16(p, _mm256_loadu_si256(w3.add(k).cast::<__m256i>()));
 
-            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(m0, ones16));
-            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(m1, ones16));
-            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(m2, ones16));
-            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(m3, ones16));
+                s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(m0, ones16));
+                s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(m1, ones16));
+                s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(m2, ones16));
+                s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(m3, ones16));
+            }
             k += 32;
         }
 
@@ -3401,13 +3659,13 @@ mod tests {
                 1 => 255,
                 2 => -50,
                 3 => 340,
-                _ => ((i as i16 * 37) % 270) - 20,
+                _ => (((i as i32 * 37) % 270) - 20) as i16,
             };
             acc_edge.v[1][i] = match i % 4 {
                 0 => 255,
                 1 => 255,
                 2 => -120,
-                _ => ((i as i16 * 53) % 260) - 5,
+                _ => (((i as i32 * 53) % 260) - 5) as i16,
             };
         }
         if w.psqt_weights.is_some() {
@@ -3530,5 +3788,49 @@ mod tests {
         verify_v3_shape::<384, 32>(6_028_236);
         verify_v3_shape::<512, 16>(xqnn_v3_file_len(512, 16));
         verify_v3_shape::<512, 32>(xqnn_v3_file_len(512, 32));
+    }
+
+    #[test]
+    fn nnue_v4_l1024_and_l128_roundtrip_and_nnz_simd_parity() {
+        fn verify_v4_shape<const N: usize, const L2: usize>() {
+            let w = NnueWeights::new_deterministic_test_v4(N, L2);
+            assert_eq!(w.version, XQNN_VERSION_V4);
+            assert_eq!(w.l1_size, N);
+            assert!(!w.has_small_net());
+            let bytes = w.to_bytes();
+            assert_eq!(bytes.len(), xqnn_v3_file_len(N, L2));
+            let loaded = NnueWeights::from_bytes(&bytes).expect("valid .xqnn v4 roundtrip");
+            assert_eq!(loaded, w);
+            verify_deep_simd_parity::<N, L2>(&loaded);
+        }
+
+        verify_v4_shape::<128, 16>();
+        verify_v4_shape::<768, 16>();
+        verify_v4_shape::<1024, 16>();
+    }
+
+    #[test]
+    fn nnue_v4_dual_net_pack_roundtrip_and_lazy_gating() {
+        let big = NnueWeights::new_deterministic_test_v4(1024, 16);
+        let small = NnueWeights::new_deterministic_test_v4(128, 16);
+        let dual = NnueWeights::pack_dual(big, small).expect("pack Dual-Net");
+        assert!(dual.has_small_net());
+        assert_eq!(dual.l1_size, 1024);
+        assert_eq!(dual.small_net().unwrap().l1_size, 128);
+
+        let bytes = dual.to_bytes();
+        let loaded = NnueWeights::from_bytes(&bytes).expect("valid .xqnn v4 Dual-Net roundtrip");
+        assert_eq!(loaded, dual);
+        assert!(loaded.has_small_net());
+
+        // Corrupted tail byte in embedded SmallNet must fail checksum
+        let mut corrupted = bytes.clone();
+        let idx = corrupted.len() - 12;
+        corrupted[idx] ^= 0x5A;
+        assert!(NnueWeights::from_bytes(&corrupted).is_err());
+
+        // Verify evaluate_position executes cleanly through Dual-Net lazy gate
+        let pos = Position::startpos();
+        let _score = loaded.evaluate_position(&pos);
     }
 }

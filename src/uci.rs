@@ -32,6 +32,7 @@ enum WorkerCmd {
     SetOwnBook(bool),
     SetBookFile(String),
     SetBookVariety(u8),
+    SetTablebasePath(String),
     SetContempt(i32),
     SetShowWdl(bool),
     ClearHash,
@@ -151,6 +152,11 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 WorkerCmd::SetBookVariety(v) => {
                     engine.config.book_variety = v.min(100);
                 }
+                WorkerCmd::SetTablebasePath(path) => {
+                    if let Err(err) = engine.load_tablebase_path(&path) {
+                        send_line(&worker_out, &format!("info string {err}"));
+                    }
+                }
                 WorkerCmd::SetContempt(c) => {
                     engine.config.contempt = c.clamp(-100, 100);
                 }
@@ -250,6 +256,10 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 send_line(
                     &out,
                     "option name BookVariety type spin default 50 min 0 max 100",
+                );
+                send_line(
+                    &out,
+                    "option name TablebasePath type string default <empty>",
                 );
                 send_line(
                     &out,
@@ -551,6 +561,9 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
             if let Ok(v) = value.parse::<u8>() {
                 let _ = tx.send(WorkerCmd::SetBookVariety(v));
             }
+        }
+        "tablebasepath" | "syzygypath" => {
+            let _ = tx.send(WorkerCmd::SetTablebasePath(value));
         }
         "contempt" => {
             if let Ok(c) = value.parse::<i32>() {

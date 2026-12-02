@@ -1,4 +1,4 @@
-/* Generated from src/ffi.rs for XiangqiX Engine C-ABI (ABI v2). */
+/* Generated from src/ffi.rs for XiangqiX Engine C-ABI (ABI v3). */
 
 #ifndef XIANGQIX_ENGINE_H
 #define XIANGQIX_ENGINE_H
@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define XQ_ABI_VERSION 2u
+#define XQ_ABI_VERSION 3u
 
 #define XQ_OK 0
 #define XQ_ERR_NULL_PTR (-1)
@@ -116,6 +116,18 @@ int32_t xiangqix_engine_load_book_bytes(
     XiangqiEngineHandle *handle,
     const uint8_t *data,
     size_t len
+);
+
+int32_t xiangqix_engine_load_pack_bytes(
+    XiangqiEngineHandle *handle,
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *key_32
+);
+
+int32_t xiangqix_engine_set_tablebase_path(
+    XiangqiEngineHandle *handle,
+    const char *path_cstr
 );
 
 int32_t xiangqix_engine_explain_position_json(

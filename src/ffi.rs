@@ -12,7 +12,7 @@ use crate::position::Position;
 use crate::search::{SearchConfig, SearchEngine, SearchLimits, MAX_UCI_ELO, MIN_UCI_ELO};
 use crate::types::Move;
 
-pub const XQ_ABI_VERSION: u32 = 2;
+pub const XQ_ABI_VERSION: u32 = 3;
 
 pub const XQ_OK: i32 = 0;
 pub const XQ_ERR_NULL_PTR: i32 = -1;
@@ -606,6 +606,61 @@ pub unsafe extern "C" fn xiangqix_engine_load_book_bytes(
         let slice = std::slice::from_raw_parts(data, len);
         let owned: Arc<[u8]> = Arc::from(slice);
         match h.engine.load_book_bytes(owned) {
+            Ok(()) => XQ_OK,
+            Err(_) => XQ_ERR_INVALID_OPTION,
+        }
+    })
+}
+
+/// Loads an encrypted `.xqpack` v1 asset (NNUE, Book, or Tablebase) directly into memory
+/// using the provided 32-byte ChaCha20-Poly1305 key (never touches disk).
+///
+/// # Safety
+/// `handle` must be valid; `data` must point to `len` bytes; `key_32` must point to 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn xiangqix_engine_load_pack_bytes(
+    handle: *mut XiangqiEngineHandle,
+    data: *const u8,
+    len: usize,
+    key_32: *const u8,
+) -> i32 {
+    ffi_guard(XQ_ERR_PANIC, || {
+        let Some(h) = handle.as_mut() else {
+            return XQ_ERR_NULL_PTR;
+        };
+        if data.is_null() || len == 0 || key_32.is_null() {
+            return XQ_ERR_NULL_PTR;
+        }
+        let slice = std::slice::from_raw_parts(data, len);
+        let key_slice = std::slice::from_raw_parts(key_32, 32);
+        let key: [u8; 32] = key_slice.try_into().unwrap();
+        match h.engine.load_xqpack_bytes(slice, &key) {
+            Ok(_) => XQ_OK,
+            Err(_) => XQ_ERR_INVALID_OPTION,
+        }
+    })
+}
+
+/// Configures the endgame tablebase (`.xqtb`) file or directory path.
+///
+/// # Safety
+/// `handle` and `path_cstr` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn xiangqix_engine_set_tablebase_path(
+    handle: *mut XiangqiEngineHandle,
+    path_cstr: *const c_char,
+) -> i32 {
+    ffi_guard(XQ_ERR_PANIC, || {
+        let Some(h) = handle.as_mut() else {
+            return XQ_ERR_NULL_PTR;
+        };
+        if path_cstr.is_null() {
+            return XQ_ERR_NULL_PTR;
+        }
+        let Ok(path_str) = CStr::from_ptr(path_cstr).to_str() else {
+            return XQ_ERR_INVALID_UTF8;
+        };
+        match h.engine.load_tablebase_path(path_str) {
             Ok(()) => XQ_OK,
             Err(_) => XQ_ERR_INVALID_OPTION,
         }

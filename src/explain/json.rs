@@ -100,6 +100,12 @@ pub fn encode_position_report(r: &PositionReport) -> String {
     } else {
         out.push_str("null");
     }
+    out.push_str(",\"openingNameZh\":");
+    if let Some(op) = r.opening_name_zh {
+        push_escaped(&mut out, op);
+    } else {
+        out.push_str("null");
+    }
     out.push_str(",\"motifs\":");
     push_motifs_array(&mut out, &r.motifs);
     out.push_str(",\"summaryZh\":");
