@@ -321,6 +321,7 @@ impl WorkerPool {
                         prev_moves: [None; MAX_PLY],
                         eval_stack: [EVAL_NONE_I32; MAX_PLY],
                         excluded_move: [Move::NONE; MAX_PLY],
+                        cutoff_cnt: [0; MAX_PLY + 2],
                         root_move_nodes: [0; MAX_MOVES],
                     };
                     done_guard.res = worker.run_helper(&mut h_pos, &job.root_moves, tid);
@@ -473,13 +474,14 @@ struct SearchWorker<'a> {
     prev_moves: [Option<(usize, usize)>; MAX_PLY],
     eval_stack: [i32; MAX_PLY],
     excluded_move: [Move; MAX_PLY],
+    cutoff_cnt: [u8; MAX_PLY + 2],
     root_move_nodes: [u64; MAX_MOVES],
 }
 
 impl SearchEngine {
     pub fn new(config: SearchConfig) -> Self {
         let tt = Arc::new(TranspositionTable::new(config.hash_mb));
-        let lmr_table = Arc::new(config.params.build_lmr_table());
+        let lmr_table = Arc::new(config.params.build_lmr_table_fp());
         Self {
             tt,
             main_state: WorkerState::new(),
@@ -494,7 +496,7 @@ impl SearchEngine {
 
     pub fn set_search_params(&mut self, params: SearchParams) {
         self.config.params = params;
-        self.lmr_table = Arc::new(params.build_lmr_table());
+        self.lmr_table = Arc::new(params.build_lmr_table_fp());
     }
 
     fn reset_finny_tables(&mut self) {
@@ -769,6 +771,7 @@ impl SearchEngine {
                 prev_moves: [None; MAX_PLY],
                 eval_stack: [EVAL_NONE_I32; MAX_PLY],
                 excluded_move: [Move::NONE; MAX_PLY],
+                cutoff_cnt: [0; MAX_PLY + 2],
                 root_move_nodes: [0; MAX_MOVES],
             };
 
@@ -1268,9 +1271,7 @@ impl<'a> SearchWorker<'a> {
                 if d.is_null {
                     cur_entry.acc.v[p_idx][..w.l1_size]
                         .copy_from_slice(&prev_entry.acc.v[p_idx][..w.l1_size]);
-                    if w.l1_size < cur_entry.acc.v[p_idx].len() {
-                        cur_entry.acc.v[p_idx][w.l1_size..].fill(0);
-                    }
+                    cur_entry.acc.psqt[p_idx] = prev_entry.acc.psqt[p_idx];
                     cur_entry.acc.bucket[p_idx] = prev_entry.acc.bucket[p_idx];
                     cur_entry.acc.mirror_h[p_idx] = prev_entry.acc.mirror_h[p_idx];
                 } else {
@@ -1521,6 +1522,7 @@ impl<'a> SearchWorker<'a> {
         let mut best_score = -INF_SCORE;
         let orig_alpha = alpha;
         let mut searched = 0usize;
+        self.cutoff_cnt[1] = 0;
 
         for i in 0..moves.len {
             pick_next(&mut moves, &mut scores, i);
@@ -1926,6 +1928,7 @@ impl<'a> SearchWorker<'a> {
         let mut quiet_len = 0usize;
         let mut caps_tried = [(0usize, 0usize, 0usize); MAX_MOVES];
         let mut cap_len = 0usize;
+        self.cutoff_cnt[ply + 1] = 0;
 
         while let Some((mv, mv_score)) = picker.next(pos, self.heuristics) {
             if mv == singular_excluded {
@@ -2074,32 +2077,36 @@ impl<'a> SearchWorker<'a> {
             } else {
                 let mut reduction = 0;
                 if depth >= 3 && legal_count > 2 && !in_check && !is_cap && !gives_check {
-                    reduction = self.lmr[depth.min(63) as usize][legal_count.min(63)];
+                    let mut r_fp = self.lmr[depth.min(63) as usize][legal_count.min(63)];
                     if tt_pv {
-                        reduction -= 1;
+                        r_fp -= 1024 + 256 * i32::from(pv_node);
                     }
                     if !improving {
-                        reduction += 1;
+                        r_fp += 768;
                     }
                     if cut_node {
-                        reduction += 1;
+                        r_fp += 1152;
                     }
                     if tt_is_cap {
-                        reduction += 1;
+                        r_fp += 896;
+                    }
+                    if self.cutoff_cnt[ply + 1] >= 3 {
+                        r_fp += 960;
                     }
                     if mv_score >= 700_000 {
-                        reduction -= 1;
+                        r_fp -= 896;
                     }
                     if let Some(threats) = picker.opp_threats() {
                         if piece_see_value(moved_piece.kind()) >= 300
                             && threats.contains(mv.from_sq())
                             && !threats.contains(mv.to_sq())
                         {
-                            reduction -= 1;
+                            r_fp -= 896;
                         }
                     }
-                    reduction -= (quiet_hist / self.params.lmr_hist_div.max(1)).clamp(-2, 2);
-                    reduction = reduction.clamp(0, (new_depth - 1).max(0));
+                    r_fp -= ((quiet_hist as i64 * 1024) / (self.params.lmr_hist_div.max(1) as i64))
+                        .clamp(-2304, 2304) as i32;
+                    reduction = ((r_fp + 512) >> 10).clamp(0, (new_depth - 1).max(0));
                 } else if is_cap
                     && mv_score < 0
                     && depth >= 3
@@ -2108,10 +2115,12 @@ impl<'a> SearchWorker<'a> {
                     && !gives_check
                     && !pv_node
                 {
-                    reduction = (self.lmr[depth.min(63) as usize][legal_count.min(63)] / 2
-                        + i32::from(cut_node)
-                        - (cap_hist / 8_192).clamp(-1, 1))
-                    .clamp(0, (new_depth - 1).max(0));
+                    let mut r_fp = self.lmr[depth.min(63) as usize][legal_count.min(63)] / 2;
+                    if cut_node {
+                        r_fp += 1024;
+                    }
+                    r_fp -= ((cap_hist as i64 * 1024) / 8_192).clamp(-1024, 1024) as i32;
+                    reduction = ((r_fp + 512) >> 10).clamp(0, (new_depth - 1).max(0));
                 }
 
                 let mut s = -self.alphabeta(
@@ -2181,6 +2190,7 @@ impl<'a> SearchWorker<'a> {
                         self.pv.update(ply, mv);
                     }
                     if score >= beta {
+                        self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         let bonus = (240 * depth - 160).clamp(32, 2560);
                         if let Some(vk) = victim_kind {
                             self.heuristics.update_capture_history(
@@ -2589,7 +2599,7 @@ mod tests {
         prepare_acc_stack(&pos, Some(&w), &mut state);
 
         let def_params = SearchParams::default();
-        let def_lmr = def_params.build_lmr_table();
+        let def_lmr = def_params.build_lmr_table_fp();
         let mut worker = SearchWorker {
             tt: &tt,
             heuristics: &mut state.heuristics,
@@ -2613,6 +2623,7 @@ mod tests {
             prev_moves: [None; MAX_PLY],
             eval_stack: [EVAL_NONE_I32; MAX_PLY],
             excluded_move: [Move::NONE; MAX_PLY],
+            cutoff_cnt: [0; MAX_PLY + 2],
             root_move_nodes: [0; MAX_MOVES],
         };
 

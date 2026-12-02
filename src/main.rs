@@ -7,7 +7,7 @@ use xiangqix_engine::matchplay::{run_sprt, run_spsa, MatchLimit, SprtConfig, Sps
 use xiangqix_engine::movegen::perft;
 use xiangqix_engine::search::params::ParamGroup;
 use xiangqix_engine::search::{SearchConfig, SearchEngine};
-use xiangqix_engine::tuning::{run_datagen, run_texel_tune};
+use xiangqix_engine::tuning::{run_datagen_with_openings, run_texel_tune};
 use xiangqix_engine::{run_bench_with_eval, uci, Position, ENGINE_DISPLAY_NAME};
 
 fn parse_flag(args: &[String], flag: &str) -> Option<String> {
@@ -57,7 +57,7 @@ fn print_help() {
     println!("  xiangqix-engine eval [fen] [--evalfile <net.xqnn>]");
     println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--openings <path.epd>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
     println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--openings <path.epd>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
-    println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--evalfile <net.xqnn>] [--out <file>]");
+    println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--openings <path.epd>] [--evalfile <net.xqnn>] [--out <file>]");
     println!("  xiangqix-engine tune --data <file> [--epochs N]");
     println!("  xiangqix-engine tune-nnue --data <file> [--epochs N] [--out <net.xqnn>]");
 }
@@ -239,6 +239,7 @@ fn main() -> ExitCode {
         }
         Some("datagen") => {
             let evalfile = parse_flag(&args[1..], "--evalfile");
+            let openings = parse_flag(&args[1..], "--openings");
             let games = parse_flag(&args, "--games")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(100);
@@ -252,8 +253,15 @@ fn main() -> ExitCode {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(100_003);
             let out = parse_flag(&args, "--out").unwrap_or_else(|| "datagen.epd".to_string());
-            if let Err(e) = run_datagen(games, nodes, concurrency, &out, evalfile.as_deref(), seed)
-            {
+            if let Err(e) = run_datagen_with_openings(
+                games,
+                nodes,
+                concurrency,
+                &out,
+                evalfile.as_deref(),
+                seed,
+                openings.as_deref(),
+            ) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }

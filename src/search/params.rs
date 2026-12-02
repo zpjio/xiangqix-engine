@@ -228,10 +228,10 @@ impl Default for SearchParams {
             hp_depth_mul: 4096,
             quiet_see_mul: 35,
             cap_see_mul: 110,
-            lmr_base_x100: 104,
-            lmr_div_x100: 224,
-            lmr_hist_div: 14_536,
-            lmr_deeper_base: 33,
+            lmr_base_x100: 96,
+            lmr_div_x100: 278,
+            lmr_hist_div: 10_613,
+            lmr_deeper_base: 39,
             se_beta_x10: 20,
             se_double_margin: 20,
             corr_div: 320,
@@ -303,6 +303,20 @@ impl SearchParams {
             for (m, cell) in row.iter_mut().enumerate().skip(1) {
                 let r = base + (d as f64).ln() * (m as f64).ln() / div;
                 *cell = (r as i32).max(0);
+            }
+        }
+        t
+    }
+
+    /// Fixed-point (`1/1024`-ply) LMR base table for low-cliff fractional reductions.
+    pub fn build_lmr_table_fp(&self) -> [[i32; 64]; 64] {
+        let base = (self.lmr_base_x100 as f64) / 100.0;
+        let div = (self.lmr_div_x100.max(1) as f64) / 100.0;
+        let mut t = [[0i32; 64]; 64];
+        for (d, row) in t.iter_mut().enumerate().skip(1) {
+            for (m, cell) in row.iter_mut().enumerate().skip(1) {
+                let r = base + (d as f64).ln() * (m as f64).ln() / div;
+                *cell = (r * 1024.0).round().max(0.0) as i32;
             }
         }
         t

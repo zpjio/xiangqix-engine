@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-PyTorch CUDA / MPS / CPU GPU Trainer for XiangqiX HalfKA NNUE (`.xqnn` v1 & v2).
+PyTorch CUDA / MPS / CPU GPU Trainer for XiangqiX HalfKA NNUE (`.xqnn` v1, v2 & v3).
 
 Supports:
   - `.xqnn` v1: 7560 -> L1x2 -> 8 SCReLU (`L1 in {256, 384, 512}`)
   - `.xqnn` v2: 7560 -> L1x2 -> Pairwise Clamp-Mul (>>9) -> 8x16 i8 L2 (>>6)
-    -> Dual Activation (16 CReLU || 16 SCReLU >>7) -> 8x32 L3 (/8128), with STE QAT (`L1 in {384, 512}`)
+    -> Dual Activation (16 CReLU || 15 SCReLU >>7 || 1 Linear) -> 8x32 L3 (/8128), with STE QAT (`L1 in {384, 512}`)
+  - `.xqnn` v3: `.xqnn` v2 + 8-bucket incremental PSQT + configurable `L2 in {16, 32}`
   - 3-column distillation datasets: `<fen> | <red_cp> | <red_result>`
   - 2-column outcome datasets:      `<fen> | <red_result>`
   - Chunked NumPy parsing + binary `.npz` dataset cache (`--cache`, `--base-cache`)
   - Leak-free block train/val split with train-only horizontal-flip augmentation
-  - Dynamic `--teacher-scale`, `--loss-power`, `--ft-wd`, `--gpu-resident`, SWA & QAT
+  - Dynamic `--teacher-scale`, `--loss-power` / `--loss-power-end`, `--legacy-prefix-weight`,
+    `--ft-wd`, `--gpu-resident`, SWA & QAT
 
-Exports checksum-verified `.xqnn` v1/v2 binary weights directly loadable by `xiangqix-engine`.
+Exports checksum-verified `.xqnn` v1/v2/v3 binary weights directly loadable by `xiangqix-engine`.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ SUPPORTED_L1_SIZES = (256, 384, 512)
 V2_L1_SIZES = (384, 512)
 V2_L2_OUT = 16
 V2_L3_IN = V2_L2_OUT * 2
+V3_L2_SIZES = (16, 32)
 V2_PW_SCALE = (255 * 255) >> 9  # 127
 V2_OUT_SCALE = V2_PW_SCALE * 64  # 8128
 QA = 255
@@ -56,6 +59,7 @@ EVAL_SCALE = 400
 XQNN_MAGIC = b"XQNN"
 XQNN_VERSION = 1
 XQNN_VERSION_V2 = 2
+XQNN_VERSION_V3 = 3
 
 
 def xqnn_v1_file_len(l1_size: int) -> int:
@@ -77,6 +81,20 @@ def xqnn_v2_file_len(l1_size: int) -> int:
         + (NUM_OUTPUT_BUCKETS * V2_L2_OUT * l1_size)
         + (NUM_OUTPUT_BUCKETS * V2_L2_OUT * 4)
         + (NUM_OUTPUT_BUCKETS * V2_L3_IN * 2)
+        + (NUM_OUTPUT_BUCKETS * 4)
+        + 8
+    )
+
+
+def xqnn_v3_file_len(l1_size: int, l2_size: int) -> int:
+    return (
+        36
+        + (l1_size * 2)
+        + (NUM_FEATURES * l1_size * 2)
+        + (NUM_FEATURES * NUM_OUTPUT_BUCKETS * 2)
+        + (NUM_OUTPUT_BUCKETS * l2_size * l1_size)
+        + (NUM_OUTPUT_BUCKETS * l2_size * 4)
+        + (NUM_OUTPUT_BUCKETS * (l2_size * 2) * 2)
         + (NUM_OUTPUT_BUCKETS * 4)
         + 8
     )
@@ -483,15 +501,36 @@ def _ste_quantize(x: torch.Tensor, scale: float) -> torch.Tensor:
     return x + (q - x).detach()
 
 
-class HalfKaPairwiseMlpNet(nn.Module):
-    """`.xqnn` v2: Pairwise Clamp-Mul (>>9) -> 8x16 i8 L2 (>>6) -> 16 CReLU || 15 SCReLU (>>7) || 1 Linear -> L3 (/8128)."""
+def _c_trunc_div(num: torch.Tensor, denom: int) -> torch.Tensor:
+    abs_q = torch.div(torch.abs(num), denom, rounding_mode="floor")
+    return torch.where(num < 0, -abs_q, abs_q)
 
-    def __init__(self, use_factorizer: bool = False, l1_size: int = 384) -> None:
+
+def _c_trunc_div_int(num: int, denom: int) -> int:
+    return int(num // denom if num >= 0 else -((-num) // denom))
+
+
+class HalfKaPairwiseMlpNet(nn.Module):
+    """`.xqnn` v2/v3: Pairwise Clamp-Mul (>>9) -> 8xL2 i8 (>>6) -> Dual (L2 CReLU || L2-1 SCReLU >>7 || 1 Linear) -> L3 + optional PSQT (/8128)."""
+
+    def __init__(
+        self,
+        use_factorizer: bool = False,
+        l1_size: int = 384,
+        l2_size: int = V2_L2_OUT,
+        use_psqt: bool = False,
+    ) -> None:
         super().__init__()
         if l1_size not in V2_L1_SIZES:
-            raise ValueError(f"unsupported v2 l1_size={l1_size}, expected one of {V2_L1_SIZES}")
+            raise ValueError(f"unsupported deep l1_size={l1_size}, expected one of {V2_L1_SIZES}")
+        if l2_size not in V3_L2_SIZES:
+            raise ValueError(f"unsupported deep l2_size={l2_size}, expected one of {V3_L2_SIZES}")
         self.l1_size = l1_size
         self.half = l1_size // 2
+        self.l2_size = l2_size
+        self.l3_in = l2_size * 2
+        self.use_psqt = use_psqt
+
         self.ft = nn.EmbeddingBag(NUM_FEATURES + 1, l1_size, mode="sum", padding_idx=NUM_FEATURES)
         self.ft_shared: Optional[nn.EmbeddingBag] = (
             nn.EmbeddingBag(
@@ -503,10 +542,31 @@ class HalfKaPairwiseMlpNet(nn.Module):
             if use_factorizer
             else None
         )
+        self.psqt: Optional[nn.EmbeddingBag] = (
+            nn.EmbeddingBag(
+                NUM_FEATURES + 1,
+                NUM_OUTPUT_BUCKETS,
+                mode="sum",
+                padding_idx=NUM_FEATURES,
+            )
+            if use_psqt
+            else None
+        )
+        self.psqt_shared: Optional[nn.EmbeddingBag] = (
+            nn.EmbeddingBag(
+                FEATURES_PER_BUCKET + 1,
+                NUM_OUTPUT_BUCKETS,
+                mode="sum",
+                padding_idx=FEATURES_PER_BUCKET,
+            )
+            if (use_psqt and use_factorizer)
+            else None
+        )
+
         self.l1_bias = nn.Parameter(torch.full((l1_size,), 0.25))
-        self.l2_weight = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, V2_L2_OUT, l1_size))
-        self.l2_bias = nn.Parameter(torch.full((NUM_OUTPUT_BUCKETS, V2_L2_OUT), 0.25))
-        self.l3_weight = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, V2_L3_IN))
+        self.l2_weight = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, l2_size, l1_size))
+        self.l2_bias = nn.Parameter(torch.full((NUM_OUTPUT_BUCKETS, l2_size), 0.25))
+        self.l3_weight = nn.Parameter(torch.empty(NUM_OUTPUT_BUCKETS, self.l3_in))
         self.l3_bias = nn.Parameter(torch.zeros(NUM_OUTPUT_BUCKETS))
 
         with torch.no_grad():
@@ -517,10 +577,14 @@ class HalfKaPairwiseMlpNet(nn.Module):
             else:
                 nn.init.uniform_(self.ft.weight[:NUM_FEATURES], -0.06, 0.06)
             self.ft.weight[NUM_FEATURES].zero_()
+            if self.psqt is not None:
+                self.psqt.weight.zero_()
+            if self.psqt_shared is not None:
+                self.psqt_shared.weight.zero_()
             nn.init.normal_(self.l2_weight, mean=0.0, std=math.sqrt(2.0 / l1_size))
-            self.l2_bias[:, 15] = 0.0
+            self.l2_bias[:, l2_size - 1] = 0.0
             nn.init.normal_(self.l3_weight, mean=0.0, std=0.1)
-            self.l3_weight[:, 31] = 0.5
+            self.l3_weight[:, self.l3_in - 1] = 0.5
 
     def raw_forward(
         self,
@@ -530,6 +594,10 @@ class HalfKaPairwiseMlpNet(nn.Module):
         qat: bool = False,
     ) -> torch.Tensor:
         batch_idx = torch.arange(buckets.size(0), device=buckets.device)
+        l2_m1 = self.l2_size - 1
+        screlu_end = self.l3_in - 1
+        l3_last = self.l3_in - 1
+
         if qat:
             if self.ft_shared is not None:
                 w_fold = (
@@ -565,45 +633,71 @@ class HalfKaPairwiseMlpNet(nn.Module):
             b2_q = _ste_quantize(self.l2_bias, float(V2_OUT_SCALE))
             z_all = F.linear(
                 pw,
-                w2_q.reshape(NUM_OUTPUT_BUCKETS * V2_L2_OUT, self.l1_size),
-                b2_q.reshape(NUM_OUTPUT_BUCKETS * V2_L2_OUT),
-            ).view(-1, NUM_OUTPUT_BUCKETS, V2_L2_OUT)
+                w2_q.reshape(NUM_OUTPUT_BUCKETS * self.l2_size, self.l1_size),
+                b2_q.reshape(NUM_OUTPUT_BUCKETS * self.l2_size),
+            ).view(-1, NUM_OUTPUT_BUCKETS, self.l2_size)
             z_f = z_all[batch_idx, buckets]
 
-            # Exact integer L2 dot product recovers bit-accurate >> 6, >> 7 and slot-31 passthrough.
+            # Exact integer L2 dot product recovers bit-accurate >> 6, >> 7 and final-slot passthrough.
             z_int = torch.round(z_f * float(V2_OUT_SCALE))
             c_int = torch.clamp(torch.floor(z_int / 64.0), 0.0, float(V2_PW_SCALE))
-            s_int_15 = torch.floor((c_int[:, :15] * c_int[:, :15]) / 128.0)
+            s_int = torch.floor((c_int[:, :l2_m1] * c_int[:, :l2_m1]) / 128.0)
 
             c_f = torch.clamp(z_f, 0.0, 1.0)
-            s_f_15 = c_f[:, :15].square()
+            s_f = c_f[:, :l2_m1].square()
             c_act = c_f + (c_int / float(V2_PW_SCALE) - c_f).detach()
-            s_act_15 = s_f_15 + (s_int_15 / float(V2_PW_SCALE) - s_f_15).detach()
+            s_act = s_f + (s_int / float(V2_PW_SCALE) - s_f).detach()
 
             w3_q = _ste_quantize(self.l3_weight.clamp(-511.0, 511.0), float(QB))
             b3_q = _ste_quantize(self.l3_bias, float(V2_OUT_SCALE))
             w3_b = w3_q[buckets]
-            z15_i64 = z_int[:, 15].to(torch.int64)
-            w31_i64 = torch.round(w3_b[:, 31] * float(QB)).to(torch.int64)
-            pass_q = ((z15_i64 * w31_i64) >> 6).to(z_f.dtype) / float(V2_OUT_SCALE)
-            pass_f = z_f[:, 15] * w3_b[:, 31]
+            z_last_i64 = z_int[:, l2_m1].to(torch.int64)
+            w3_last_i64 = torch.round(w3_b[:, l3_last] * float(QB)).to(torch.int64)
+            pass_q = ((z_last_i64 * w3_last_i64) >> 6).to(z_f.dtype) / float(V2_OUT_SCALE)
+            pass_f = z_f[:, l2_m1] * w3_b[:, l3_last]
             pass_term = pass_f + (pass_q - pass_f).detach()
 
-            return (
-                (torch.cat([c_act, s_act_15], dim=-1) * w3_b[:, :31]).sum(dim=-1)
+            out = (
+                (torch.cat([c_act, s_act], dim=-1) * w3_b[:, :screlu_end]).sum(dim=-1)
                 + pass_term
                 + b3_q[buckets]
             )
+            if self.psqt is not None:
+                max_psqt = 32767.0 / float(V2_OUT_SCALE)
+                if self.psqt_shared is not None:
+                    p_fold = (
+                        self.psqt.weight[:NUM_FEATURES]
+                        + self.psqt_shared.weight[:FEATURES_PER_BUCKET].repeat(NUM_BUCKETS, 1)
+                    ).clamp(-max_psqt, max_psqt)
+                else:
+                    p_fold = self.psqt.weight[:NUM_FEATURES].clamp(-max_psqt, max_psqt)
+                p_fold_q = _ste_quantize(p_fold, float(V2_OUT_SCALE))
+                p_table = torch.cat([p_fold_q, self.psqt.weight.new_zeros(1, NUM_OUTPUT_BUCKETS)], dim=0)
+                u_p = F.embedding_bag(us_idx, p_table, mode="sum", padding_idx=NUM_FEATURES)[
+                    batch_idx, buckets
+                ]
+                t_p = F.embedding_bag(them_idx, p_table, mode="sum", padding_idx=NUM_FEATURES)[
+                    batch_idx, buckets
+                ]
+                psqt_f = 0.5 * (u_p - t_p)
+                u_p_i64 = torch.round(u_p * float(V2_OUT_SCALE)).to(torch.int64)
+                t_p_i64 = torch.round(t_p * float(V2_OUT_SCALE)).to(torch.int64)
+                psqt_q = _c_trunc_div(u_p_i64 - t_p_i64, 2).to(z_f.dtype) / float(V2_OUT_SCALE)
+                out = out + psqt_f + (psqt_q - psqt_f).detach()
+            return out
 
         u_acc = self.ft(us_idx) + self.l1_bias
         t_acc = self.ft(them_idx) + self.l1_bias
-        if self.ft_shared is not None:
+        u_base = None
+        t_base = None
+        if self.ft_shared is not None or self.psqt_shared is not None:
             u_base = torch.where(
                 us_idx < NUM_FEATURES, us_idx % FEATURES_PER_BUCKET, FEATURES_PER_BUCKET
             )
             t_base = torch.where(
                 them_idx < NUM_FEATURES, them_idx % FEATURES_PER_BUCKET, FEATURES_PER_BUCKET
             )
+        if self.ft_shared is not None:
             u_acc = u_acc + self.ft_shared(u_base)
             t_acc = t_acc + self.ft_shared(t_base)
 
@@ -615,13 +709,21 @@ class HalfKaPairwiseMlpNet(nn.Module):
         )
         z_all = F.linear(
             pw,
-            self.l2_weight.reshape(NUM_OUTPUT_BUCKETS * V2_L2_OUT, self.l1_size),
-            self.l2_bias.reshape(NUM_OUTPUT_BUCKETS * V2_L2_OUT),
-        ).view(-1, NUM_OUTPUT_BUCKETS, V2_L2_OUT)
+            self.l2_weight.reshape(NUM_OUTPUT_BUCKETS * self.l2_size, self.l1_size),
+            self.l2_bias.reshape(NUM_OUTPUT_BUCKETS * self.l2_size),
+        ).view(-1, NUM_OUTPUT_BUCKETS, self.l2_size)
         z = z_all[batch_idx, buckets]
         c_act = torch.clamp(z, 0.0, 1.0)
-        dual = torch.cat([c_act, c_act[:, :15].square(), z[:, 15:16]], dim=-1)
-        return (dual * self.l3_weight[buckets]).sum(dim=-1) + self.l3_bias[buckets]
+        dual = torch.cat([c_act, c_act[:, :l2_m1].square(), z[:, l2_m1 : self.l2_size]], dim=-1)
+        out = (dual * self.l3_weight[buckets]).sum(dim=-1) + self.l3_bias[buckets]
+        if self.psqt is not None:
+            u_p = self.psqt(us_idx)[batch_idx, buckets]
+            t_p = self.psqt(them_idx)[batch_idx, buckets]
+            if self.psqt_shared is not None:
+                u_p = u_p + self.psqt_shared(u_base)[batch_idx, buckets]
+                t_p = t_p + self.psqt_shared(t_base)[batch_idx, buckets]
+            out = out + 0.5 * (u_p - t_p)
+        return out
 
     def forward(
         self,
@@ -638,6 +740,13 @@ class HalfKaPairwiseMlpNet(nn.Module):
         if self.ft_shared is not None:
             self.ft_shared.weight[:FEATURES_PER_BUCKET].clamp_(-120.0, 120.0)
             self.ft_shared.weight[FEATURES_PER_BUCKET].zero_()
+        max_psqt = 32767.0 / float(V2_OUT_SCALE)
+        if self.psqt is not None:
+            self.psqt.weight[:NUM_FEATURES].clamp_(-max_psqt, max_psqt)
+            self.psqt.weight[NUM_FEATURES].zero_()
+        if self.psqt_shared is not None:
+            self.psqt_shared.weight[:FEATURES_PER_BUCKET].clamp_(-max_psqt, max_psqt)
+            self.psqt_shared.weight[FEATURES_PER_BUCKET].zero_()
         self.l1_bias.clamp_(-120.0, 120.0)
         max_w2 = 127.0 / float(QB)
         self.l2_weight.clamp_(-max_w2, max_w2)
@@ -727,13 +836,14 @@ def quantized_eval_fen(
             u_c * u_c * l2_us_q[ob].astype(np.int64) + t_c * t_c * l2_them_q[ob].astype(np.int64)
         )
     )
-    total = (dot // QA if dot >= 0 else -((-dot) // QA)) + int(l2_bias_q[ob])
-    scaled = total * EVAL_SCALE
-    denom = QA * QB
-    return int(scaled // denom if scaled >= 0 else -((-scaled) // denom))
+    total = _c_trunc_div_int(dot, QA) + int(l2_bias_q[ob])
+    return _c_trunc_div_int(total * EVAL_SCALE, QA * QB)
 
 
-def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
+def export_xqnn_deep(
+    model: HalfKaPairwiseMlpNet, out_path: pathlib.Path, version: int
+) -> Tuple[np.ndarray, ...]:
+    is_v3 = version == XQNN_VERSION_V3
     with torch.no_grad():
         l1_b_f = model.l1_bias.detach().cpu().numpy().clip(-120.0, 120.0)
         l1_w_f = model.ft.weight[:NUM_FEATURES].detach().cpu().numpy()
@@ -746,6 +856,15 @@ def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple
         l2_b_f = model.l2_bias.detach().cpu().numpy()
         l3_w_f = model.l3_weight.detach().cpu().numpy().clip(-511.0, 511.0)
         l3_b_f = model.l3_bias.detach().cpu().numpy()
+        psqt_q = None
+        if is_v3:
+            assert model.psqt is not None
+            max_psqt = 32767.0 / float(V2_OUT_SCALE)
+            psqt_f = model.psqt.weight[:NUM_FEATURES].detach().cpu().numpy()
+            if model.psqt_shared is not None:
+                ps_w = model.psqt_shared.weight[:FEATURES_PER_BUCKET].detach().cpu().numpy()
+                psqt_f = psqt_f + np.tile(ps_w, (NUM_BUCKETS, 1))
+            psqt_q = clamp_to_i16(psqt_f.clip(-max_psqt, max_psqt) * V2_OUT_SCALE)
 
     l1_bias_q = clamp_to_i16(l1_b_f * QA)
     l1_weights_q = clamp_to_i16(l1_w_f * QA)
@@ -754,14 +873,15 @@ def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple
     l3_weights_q = clamp_to_i16(l3_w_f * QB)
     l3_bias_q = np.rint(l3_b_f * V2_OUT_SCALE).astype("<i4")
 
+    out_field = NUM_OUTPUT_BUCKETS | ((model.l2_size << 16) if is_v3 else 0)
     header = struct.pack(
         "<4s8I",
         XQNN_MAGIC,
-        XQNN_VERSION_V2,
+        version,
         NUM_BUCKETS,
         NUM_FEATURES,
         model.l1_size,
-        NUM_OUTPUT_BUCKETS,
+        out_field,
         QA,
         QB,
         EVAL_SCALE,
@@ -770,6 +890,7 @@ def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple
         header
         + l1_bias_q.tobytes()
         + l1_weights_q.tobytes()
+        + (psqt_q.tobytes() if psqt_q is not None else b"")
         + l2_weights_q.astype("<i1").tobytes()
         + l2_bias_q.tobytes()
         + l3_weights_q.tobytes()
@@ -777,18 +898,32 @@ def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple
     )
     checksum = fnv1a_64(payload)
     blob = payload + struct.pack("<Q", checksum)
-    expected_len = xqnn_v2_file_len(model.l1_size)
+    expected_len = (
+        xqnn_v3_file_len(model.l1_size, model.l2_size) if is_v3 else xqnn_v2_file_len(model.l1_size)
+    )
     assert len(blob) == expected_len, f"unexpected size {len(blob)} != {expected_len}"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
+    if is_v3:
+        assert psqt_q is not None
+        return l1_bias_q, l1_weights_q, psqt_q, l2_weights_q, l2_bias_q, l3_weights_q, l3_bias_q
     return l1_bias_q, l1_weights_q, l2_weights_q, l2_bias_q, l3_weights_q, l3_bias_q
 
 
-def quantized_eval_fen_v2(
+def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
+    return export_xqnn_deep(model, out_path, XQNN_VERSION_V2)
+
+
+def export_xqnn_v3(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
+    return export_xqnn_deep(model, out_path, XQNN_VERSION_V3)
+
+
+def quantized_eval_fen_deep(
     fen: str,
     l1_bias_q: np.ndarray,
     l1_weights_q: np.ndarray,
+    psqt_q: Optional[np.ndarray],
     l2_weights_q: np.ndarray,
     l2_bias_q: np.ndarray,
     l3_weights_q: np.ndarray,
@@ -800,6 +935,9 @@ def quantized_eval_fen_v2(
     uf, tf = encode_position(stm, r_ksq, b_ksq, pieces)
     ob = output_bucket_from_pieces(len(pieces))
     half = len(l1_bias_q) // 2
+    l2_size = l2_weights_q.shape[1]
+    l2_m1 = l2_size - 1
+    l3_last = l2_size * 2 - 1
 
     u_acc = l1_bias_q.astype(np.int64) + l1_weights_q[uf].sum(axis=0, dtype=np.int64)
     t_acc = l1_bias_q.astype(np.int64) + l1_weights_q[tf].sum(axis=0, dtype=np.int64)
@@ -811,22 +949,51 @@ def quantized_eval_fen_v2(
 
     dots = l2_bias_q[ob].astype(np.int64) + l2_weights_q[ob].astype(np.int64) @ pw
     c = np.clip(dots >> 6, 0, V2_PW_SCALE)
-    s15 = (c[:15] * c[:15]) >> 7
+    s = (c[:l2_m1] * c[:l2_m1]) >> 7
     l3_w = l3_weights_q[ob].astype(np.int64)
-    pass_term = (int(dots[15]) * int(l3_w[31])) >> 6
+    pass_term = (int(dots[l2_m1]) * int(l3_w[l3_last])) >> 6
+    psqt_term = 0
+    if psqt_q is not None:
+        u_p = int(psqt_q[uf, ob].astype(np.int64).sum())
+        t_p = int(psqt_q[tf, ob].astype(np.int64).sum())
+        psqt_term = _c_trunc_div_int(u_p - t_p, 2)
     l3_sum = (
         int(l3_bias_q[ob])
-        + int(np.sum(c * l3_w[:16]))
-        + int(np.sum(s15 * l3_w[16:31]))
+        + int(np.sum(c * l3_w[:l2_size]))
+        + int(np.sum(s * l3_w[l2_size:l3_last]))
         + pass_term
+        + psqt_term
     )
-    scaled = l3_sum * EVAL_SCALE
-    return int(scaled // V2_OUT_SCALE if scaled >= 0 else -((-scaled) // V2_OUT_SCALE))
+    return _c_trunc_div_int(l3_sum * EVAL_SCALE, V2_OUT_SCALE)
 
 
-def _c_trunc_div(num: torch.Tensor, denom: int) -> torch.Tensor:
-    abs_q = torch.div(torch.abs(num), denom, rounding_mode="floor")
-    return torch.where(num < 0, -abs_q, abs_q)
+def quantized_eval_fen_v2(
+    fen: str,
+    l1_bias_q: np.ndarray,
+    l1_weights_q: np.ndarray,
+    l2_weights_q: np.ndarray,
+    l2_bias_q: np.ndarray,
+    l3_weights_q: np.ndarray,
+    l3_bias_q: np.ndarray,
+) -> int:
+    return quantized_eval_fen_deep(
+        fen, l1_bias_q, l1_weights_q, None, l2_weights_q, l2_bias_q, l3_weights_q, l3_bias_q
+    )
+
+
+def quantized_eval_fen_v3(
+    fen: str,
+    l1_bias_q: np.ndarray,
+    l1_weights_q: np.ndarray,
+    psqt_q: np.ndarray,
+    l2_weights_q: np.ndarray,
+    l2_bias_q: np.ndarray,
+    l3_weights_q: np.ndarray,
+    l3_bias_q: np.ndarray,
+) -> int:
+    return quantized_eval_fen_deep(
+        fen, l1_bias_q, l1_weights_q, psqt_q, l2_weights_q, l2_bias_q, l3_weights_q, l3_bias_q
+    )
 
 
 def evaluate_quantized_val(
@@ -848,13 +1015,23 @@ def evaluate_quantized_val(
     l1_w_t = torch.from_numpy(l1_w_pad).to(device=device, dtype=torch.float32)
     l1_b_t = torch.from_numpy(l1_b_q).to(device=device, dtype=torch.float32)
 
-    if arch == "v2":
-        _, _, l2_w_q, l2_b_q, l3_w_q, l3_b_q = q_params
+    is_deep = arch in ("v2", "v3")
+    psqt_t = None
+    if is_deep:
+        if arch == "v3":
+            _, _, psqt_q, l2_w_q, l2_b_q, l3_w_q, l3_b_q = q_params
+            psqt_pad = np.vstack([psqt_q, np.zeros((1, NUM_OUTPUT_BUCKETS), dtype=psqt_q.dtype)])
+            psqt_t = torch.from_numpy(psqt_pad).to(device=device, dtype=torch.float32)
+        else:
+            _, _, l2_w_q, l2_b_q, l3_w_q, l3_b_q = q_params
         l2_w_t = torch.from_numpy(l2_w_q).to(device=device, dtype=torch.float32)
         l2_b_t = torch.from_numpy(l2_b_q).to(device=device, dtype=torch.float32)
         l3_w_t = torch.from_numpy(l3_w_q).to(device=device, dtype=torch.float32)
         l3_b_t = torch.from_numpy(l3_b_q).to(device=device, dtype=torch.float32)
         half = l1_w_q.shape[1] // 2
+        l2_size = l2_w_q.shape[1]
+        l2_m1 = l2_size - 1
+        l3_last = l2_size * 2 - 1
     else:
         _, _, l2_u_q, l2_t_q, l2_b_q = q_params
         l2_u_t = torch.from_numpy(l2_u_q).to(device=device, dtype=torch.float32)
@@ -873,7 +1050,7 @@ def evaluate_quantized_val(
             u_acc = F.embedding_bag(ub, l1_w_t, mode="sum", padding_idx=NUM_FEATURES) + l1_b_t
             t_acc = F.embedding_bag(tb, l1_w_t, mode="sum", padding_idx=NUM_FEATURES) + l1_b_t
 
-            if arch == "v2":
+            if is_deep:
                 uc = torch.clamp(torch.round(u_acc), 0, QA)
                 tc = torch.clamp(torch.round(t_acc), 0, QA)
                 upw = torch.floor((uc[:, :half] * uc[:, half:]) / 512.0)
@@ -882,20 +1059,34 @@ def evaluate_quantized_val(
                 batch_idx = torch.arange(obb.size(0), device=obb.device)
                 dots_all = F.linear(
                     pw,
-                    l2_w_t.reshape(NUM_OUTPUT_BUCKETS * V2_L2_OUT, l1_w_q.shape[1]),
-                    l2_b_t.reshape(NUM_OUTPUT_BUCKETS * V2_L2_OUT),
-                ).view(-1, NUM_OUTPUT_BUCKETS, V2_L2_OUT)
+                    l2_w_t.reshape(NUM_OUTPUT_BUCKETS * l2_size, l1_w_q.shape[1]),
+                    l2_b_t.reshape(NUM_OUTPUT_BUCKETS * l2_size),
+                ).view(-1, NUM_OUTPUT_BUCKETS, l2_size)
                 dots = dots_all[batch_idx, obb]
                 dots_i64 = torch.round(dots).to(torch.int64)
-                c = torch.clamp(torch.floor(dots_i64.to(torch.float32) / 64.0), 0, V2_PW_SCALE)
-                s15 = torch.floor((c[:, :15] * c[:, :15]) / 128.0)
+                c = torch.clamp(dots_i64 >> 6, 0, V2_PW_SCALE)
+                s = (c[:, :l2_m1] * c[:, :l2_m1]) >> 7
                 w3_b = l3_w_t[obb].to(torch.int64)
-                pass_i64 = (dots_i64[:, 15] * w3_b[:, 31]) >> 6
+                pass_i64 = (dots_i64[:, l2_m1] * w3_b[:, l3_last]) >> 6
+                psqt_diff = 0
+                if psqt_t is not None:
+                    u_p = torch.round(
+                        F.embedding_bag(ub, psqt_t, mode="sum", padding_idx=NUM_FEATURES)[
+                            batch_idx, obb
+                        ]
+                    ).to(torch.int64)
+                    t_p = torch.round(
+                        F.embedding_bag(tb, psqt_t, mode="sum", padding_idx=NUM_FEATURES)[
+                            batch_idx, obb
+                        ]
+                    ).to(torch.int64)
+                    psqt_diff = _c_trunc_div(u_p - t_p, 2)
                 l3_sum = (
                     l3_b_t[obb].to(torch.int64)
-                    + (c.to(torch.int64) * w3_b[:, :16]).sum(dim=-1)
-                    + (s15.to(torch.int64) * w3_b[:, 16:31]).sum(dim=-1)
+                    + (c * w3_b[:, :l2_size]).sum(dim=-1)
+                    + (s * w3_b[:, l2_size:l3_last]).sum(dim=-1)
                     + pass_i64
+                    + psqt_diff
                 )
                 pred_cp = _c_trunc_div(l3_sum * EVAL_SCALE, V2_OUT_SCALE)
             else:
@@ -939,7 +1130,7 @@ def select_device(req: str) -> torch.device:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="XiangqiX .xqnn v1/v2 HalfKA PyTorch GPU trainer")
+    p = argparse.ArgumentParser(description="XiangqiX .xqnn v1/v2/v3 HalfKA PyTorch GPU trainer")
     p.add_argument("--data", nargs="*", default=[], help="One or more EPD dataset files")
     p.add_argument("--cache", default="", help="Optional .npz cache path (load if exists, else build)")
     p.add_argument(
@@ -950,23 +1141,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out", required=True, help="Output .xqnn file path")
     p.add_argument(
         "--arch",
-        choices=["v1", "v2"],
+        choices=["v1", "v2", "v3"],
         default="v1",
-        help="Network head architecture: v1 (SCReLU) or v2 (Pairwise + i8 Dual MLP)",
+        help="Network head architecture: v1 (SCReLU), v2 (Pairwise + i8 Dual MLP), or v3 (v2 + 8-bucket PSQT + L2∈{16,32})",
     )
     p.add_argument(
         "--l1-size",
         type=int,
         default=L1_SIZE,
         choices=list(SUPPORTED_L1_SIZES),
-        help="Hidden accumulator width L1 per perspective (256/384/512 for v1; 384/512 for v2)",
+        help="Hidden accumulator width L1 per perspective (256/384/512 for v1; 384/512 for v2/v3)",
+    )
+    p.add_argument(
+        "--l2-size",
+        type=int,
+        default=V2_L2_OUT,
+        choices=list(V3_L2_SIZES),
+        help="Deep L2 width for --arch v3 (16 or 32; must be 16 for --arch v2)",
     )
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument(
         "--qat-epochs",
         type=int,
         default=0,
-        help="For --arch v2, enable integer-exact STE QAT during the final N epochs",
+        help="For --arch v2/v3, enable integer-exact STE QAT during the final N epochs",
     )
     p.add_argument("--batch-size", type=int, default=16384)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -975,7 +1173,7 @@ def parse_args() -> argparse.Namespace:
         "--ft-wd",
         type=float,
         default=-1.0,
-        help="Optional separate weight decay for EmbeddingBag ft layer (<0 uses --weight-decay)",
+        help="Optional separate weight decay for EmbeddingBag ft/psqt layers (<0 uses --weight-decay)",
     )
     p.add_argument("--lambda", dest="lam", type=float, default=0.75, help="Initial teacher WDL mix")
     p.add_argument(
@@ -994,7 +1192,18 @@ def parse_args() -> argparse.Namespace:
         "--loss-power",
         type=float,
         default=2.0,
-        help="Exponent p in |pred - target|^p loss (2.0 = standard MSE)",
+        help="Initial exponent p in |pred - target|^p loss (2.0 = standard MSE)",
+    )
+    p.add_argument(
+        "--loss-power-end",
+        type=float,
+        default=-1.0,
+        help="Optional final loss exponent annealed linearly from --loss-power (<0 keeps constant)",
+    )
+    p.add_argument(
+        "--legacy-prefix-weight",
+        default="",
+        help="Optional N_RAW:WEIGHT multiplier downweighting the first N_RAW raw rows (e.g. 15205096:0.5)",
     )
     p.add_argument(
         "--balance-buckets",
@@ -1030,6 +1239,21 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.arch == "v2" and args.l2_size != V2_L2_OUT:
+        raise ValueError(f"--arch v2 requires --l2-size {V2_L2_OUT}, got {args.l2_size}")
+    legacy_prefix_n = 0
+    legacy_prefix_weight = 1.0
+    if args.legacy_prefix_weight:
+        parts = args.legacy_prefix_weight.split(":", 1)
+        if len(parts) != 2:
+            raise ValueError(
+                f"invalid --legacy-prefix-weight '{args.legacy_prefix_weight}', expected N:W"
+            )
+        legacy_prefix_n = int(parts[0])
+        legacy_prefix_weight = float(parts[1])
+        if legacy_prefix_n < 0 or legacy_prefix_weight < 0.0:
+            raise ValueError(f"invalid --legacy-prefix-weight values: {args.legacy_prefix_weight}")
+
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = select_device(args.device)
@@ -1097,6 +1321,12 @@ def main() -> int:
         res_val_np = stm_res_raw[val_mask]
         hcp_val_np = has_cp_raw[val_mask]
 
+        w_raw: Optional[np.ndarray] = None
+        if args.legacy_prefix_weight:
+            w_raw = np.ones(n, dtype=np.float32)
+            if legacy_prefix_n > 0:
+                w_raw[: min(legacy_prefix_n, n)] = legacy_prefix_weight
+
         if args.augment_hflip:
             flip_mask = train_mask & has_flip_raw
             us_train_np = np.concatenate([us_raw[train_mask], us_flip[flip_mask]], axis=0)
@@ -1105,6 +1335,11 @@ def main() -> int:
             wdl_train_np = np.concatenate([wdl_raw[train_mask], wdl_raw[flip_mask]], axis=0)
             res_train_np = np.concatenate([stm_res_raw[train_mask], stm_res_raw[flip_mask]], axis=0)
             hcp_train_np = np.concatenate([has_cp_raw[train_mask], has_cp_raw[flip_mask]], axis=0)
+            w_train_np = (
+                np.concatenate([w_raw[train_mask], w_raw[flip_mask]], axis=0)
+                if w_raw is not None
+                else None
+            )
         else:
             us_train_np = us_raw[train_mask]
             them_train_np = them_raw[train_mask]
@@ -1112,16 +1347,28 @@ def main() -> int:
             wdl_train_np = wdl_raw[train_mask]
             res_train_np = stm_res_raw[train_mask]
             hcp_train_np = has_cp_raw[train_mask]
+            w_train_np = w_raw[train_mask] if w_raw is not None else None
+
+        if w_train_np is not None:
+            w_mean = float(np.mean(w_train_np, dtype=np.float64))
+            if w_mean > 0.0:
+                w_train_np = (w_train_np / w_mean).astype(np.float32)
 
         sample_check = us_train_np[: min(4096, len(us_train_np))].copy()
-        del us_raw, them_raw, us_flip, them_flip, has_flip_raw, ob_raw, stm_cp_raw, stm_res_raw, has_cp_raw, wdl_raw
+        del us_raw, them_raw, us_flip, them_flip, has_flip_raw, ob_raw, stm_cp_raw, stm_res_raw, has_cp_raw, wdl_raw, w_raw
 
         train_n = len(ob_train_np)
+        loss_p_desc = (
+            f"{args.loss_power}->{args.loss_power_end}"
+            if args.loss_power_end >= 0.0
+            else f"{args.loss_power}"
+        )
+        legacy_w_desc = args.legacy_prefix_weight if args.legacy_prefix_weight else "uniform"
         log(
             f"loaded raw={n:,} train={train_n:,} val={val_n:,} source={src_tag} "
             f"in {time.time() - t0:.2f}s (device={device}, arch={args.arch}, l1={args.l1_size}, "
-            f"qat={args.qat_epochs}, ts={args.teacher_scale}, loss_p={args.loss_power}, "
-            f"gpu_res={args.gpu_resident}, factorizer={args.factorizer}, swa={args.swa_epochs})"
+            f"l2={args.l2_size}, qat={args.qat_epochs}, ts={args.teacher_scale}, loss_p={loss_p_desc}, "
+            f"legacy_w={legacy_w_desc}, gpu_res={args.gpu_resident}, factorizer={args.factorizer}, swa={args.swa_epochs})"
         )
 
         us_train = torch.from_numpy(us_train_np)
@@ -1130,6 +1377,7 @@ def main() -> int:
         wdl_train = torch.from_numpy(wdl_train_np)
         res_train = torch.from_numpy(res_train_np)
         has_cp_train = torch.from_numpy(hcp_train_np)
+        sample_w_train = torch.from_numpy(w_train_np) if w_train_np is not None else None
 
         us_val = torch.from_numpy(us_val_np) if val_n > 0 else None
         them_val = torch.from_numpy(them_val_np) if val_n > 0 else None
@@ -1145,6 +1393,8 @@ def main() -> int:
             wdl_train = wdl_train.to(device)
             res_train = res_train.to(device)
             has_cp_train = has_cp_train.to(device)
+            if sample_w_train is not None:
+                sample_w_train = sample_w_train.to(device)
             if val_n > 0 and us_val is not None:
                 us_val = us_val.to(device)
                 them_val = them_val.to(device)
@@ -1153,9 +1403,12 @@ def main() -> int:
                 res_val = res_val.to(device)
                 has_cp_val = has_cp_val.to(device)
 
-        if args.arch == "v2":
+        if args.arch in ("v2", "v3"):
             model: nn.Module = HalfKaPairwiseMlpNet(
-                use_factorizer=args.factorizer, l1_size=args.l1_size
+                use_factorizer=args.factorizer,
+                l1_size=args.l1_size,
+                l2_size=args.l2_size,
+                use_psqt=(args.arch == "v3"),
             ).to(device)
         else:
             model = HalfKaScreluNet(use_factorizer=args.factorizer, l1_size=args.l1_size).to(device)
@@ -1168,15 +1421,16 @@ def main() -> int:
             log(f"resumed weights from {args.resume}")
 
         if args.ft_wd >= 0.0:
+            ft_prefixes = ("ft.", "ft_shared.")
             ft_params = [
                 p
                 for name, p in model.named_parameters()
-                if name.startswith("ft.") or name.startswith("ft_shared.")
+                if name.startswith(ft_prefixes)
             ]
             other_params = [
                 p
                 for name, p in model.named_parameters()
-                if not (name.startswith("ft.") or name.startswith("ft_shared."))
+                if not name.startswith(ft_prefixes)
             ]
             param_groups = [
                 {"params": ft_params, "weight_decay": args.ft_wd},
@@ -1251,7 +1505,7 @@ def main() -> int:
         swa_count = 0
         qat_start_epoch = (
             args.epochs - args.qat_epochs + 1
-            if (args.arch == "v2" and args.qat_epochs > 0)
+            if (args.arch in ("v2", "v3") and args.qat_epochs > 0)
             else args.epochs + 1
         )
         final_qat = False
@@ -1265,11 +1519,17 @@ def main() -> int:
                 log(f"entering QAT STE phase at epoch {epoch}/{args.epochs}")
             final_qat = use_qat
 
-            if args.lambda_end >= 0.0 and args.epochs > 1:
-                frac = (epoch - 1) / (args.epochs - 1)
-                lam_t = args.lam + frac * (args.lambda_end - args.lam)
-            else:
-                lam_t = args.lam
+            frac = (epoch - 1) / (args.epochs - 1) if args.epochs > 1 else 0.0
+            lam_t = (
+                args.lam + frac * (args.lambda_end - args.lam)
+                if args.lambda_end >= 0.0 and args.epochs > 1
+                else args.lam
+            )
+            p_t = (
+                args.loss_power + frac * (args.loss_power_end - args.loss_power)
+                if args.loss_power_end >= 0.0 and args.epochs > 1
+                else args.loss_power
+            )
 
             model.train()
             order = torch.randperm(train_n, device=perm_device)
@@ -1289,9 +1549,15 @@ def main() -> int:
                 optimizer.zero_grad(set_to_none=True)
                 pred = model(ub, tb, obb, qat=use_qat)
                 diff = torch.abs(pred - yb)
-                per_sample = diff.square() if args.loss_power == 2.0 else diff.pow(args.loss_power)
-                if bucket_w is not None:
+                per_sample = diff.square() if p_t == 2.0 else diff.pow(p_t)
+                if bucket_w is not None and sample_w_train is not None:
+                    sw_b = sample_w_train[b].to(device=device, non_blocking=True)
+                    loss = (per_sample * bucket_w[obb] * sw_b).mean()
+                elif bucket_w is not None:
                     loss = (per_sample * bucket_w[obb]).mean()
+                elif sample_w_train is not None:
+                    sw_b = sample_w_train[b].to(device=device, non_blocking=True)
+                    loss = (per_sample * sw_b).mean()
                 else:
                     loss = per_sample.mean()
                 loss.backward()
@@ -1328,7 +1594,7 @@ def main() -> int:
             if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs or epoch == qat_start_epoch:
                 log(
                     f"epoch {epoch:3d}/{args.epochs} qat={int(use_qat)} lr={scheduler.get_last_lr()[0]:.6f} "
-                    f"lam={lam_t:.2f} train_loss={train_loss:.6f} val_mse={val_mse:.6f}"
+                    f"lam={lam_t:.2f} p={p_t:.2f} train_loss={train_loss:.6f} val_mse={val_mse:.6f}"
                 )
 
         if swa_sum is not None and swa_count > 0:
@@ -1356,7 +1622,10 @@ def main() -> int:
             log(f"saved checkpoint {ckpt_p}")
 
         out_path = pathlib.Path(args.out)
-        if args.arch == "v2":
+        if args.arch == "v3":
+            q_params = export_xqnn_v3(model, out_path)
+            file_len = xqnn_v3_file_len(args.l1_size, args.l2_size)
+        elif args.arch == "v2":
             q_params = export_xqnn_v2(model, out_path)
             file_len = xqnn_v2_file_len(args.l1_size)
         else:
@@ -1422,7 +1691,7 @@ def main() -> int:
             max_acc = max(max_acc, int(np.max(np.abs(acc))))
         log(
             f"exported {out_path} ({file_len} bytes, arch={args.arch}, l1={args.l1_size}, "
-            f"best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)"
+            f"l2={args.l2_size}, best_val_mse={best_val:.6f}, max_|acc|={max_acc}/32767)"
         )
 
         if args.verify_bin:
@@ -1437,7 +1706,9 @@ def main() -> int:
                 ("b7_pc32", "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"),
             ]
             for label, fen in test_fens:
-                if args.arch == "v2":
+                if args.arch == "v3":
+                    py_cp = quantized_eval_fen_v3(fen, *q_params)
+                elif args.arch == "v2":
                     py_cp = quantized_eval_fen_v2(fen, *q_params)
                 else:
                     py_cp = quantized_eval_fen(fen, *q_params)

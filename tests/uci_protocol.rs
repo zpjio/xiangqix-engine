@@ -473,28 +473,7 @@ fn uci_evalfile_hot_swap_across_256_384_512_and_ponderhit_clock() {
     assert!(status.success());
 }
 
-#[test]
-fn uci_evalfile_v2_hot_swap_and_search() {
-    struct TempCleanup(std::path::PathBuf);
-    impl Drop for TempCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    let pid = std::process::id();
-    let p384 = std::env::temp_dir().join(format!("xiangqix_v2_384_{pid}.xqnn"));
-    let p512 = std::env::temp_dir().join(format!("xiangqix_v2_512_{pid}.xqnn"));
-    let _g384 = TempCleanup(p384.clone());
-    let _g512 = TempCleanup(p512.clone());
-
-    xiangqix_engine::NnueWeights::new_deterministic_test_v2(384)
-        .save_to_file(&p384)
-        .expect("save .xqnn v2 L1=384 net");
-    xiangqix_engine::NnueWeights::new_deterministic_test_v2(512)
-        .save_to_file(&p512)
-        .expect("save .xqnn v2 L1=512 net");
-
+fn assert_uci_evalfile_hot_swap_sequence(specs: &[(&str, std::path::PathBuf)]) {
     let bin = env!("CARGO_BIN_EXE_xiangqix-engine");
     let mut child = Command::new(bin)
         .stdin(Stdio::piped())
@@ -518,11 +497,7 @@ fn uci_evalfile_v2_hot_swap_and_search() {
     }
 
     writeln!(stdin, "setoption name Threads value 2").unwrap();
-    for (label, path) in [
-        ("v2_384", &p384),
-        ("v2_512", &p512),
-        ("v2_384_again", &p384),
-    ] {
+    for (label, path) in specs {
         writeln!(stdin, "setoption name EvalFile value {}", path.display()).unwrap();
         writeln!(stdin, "isready").unwrap();
         stdin.flush().unwrap();
@@ -552,7 +527,7 @@ fn uci_evalfile_v2_hot_swap_and_search() {
             }
             line.clear();
         }
-        let bm = best_mv.expect("expected bestmove with .xqnn v2");
+        let bm = best_mv.expect("expected bestmove after EvalFile hot-swap");
         assert_eq!(bm.len(), 4, "invalid bestmove {bm} for {label}");
     }
 
@@ -560,4 +535,62 @@ fn uci_evalfile_v2_hot_swap_and_search() {
     stdin.flush().unwrap();
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn uci_evalfile_v2_hot_swap_and_search() {
+    struct TempCleanup(std::path::PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let p384 = std::env::temp_dir().join(format!("xiangqix_v2_384_{pid}.xqnn"));
+    let p512 = std::env::temp_dir().join(format!("xiangqix_v2_512_{pid}.xqnn"));
+    let _g384 = TempCleanup(p384.clone());
+    let _g512 = TempCleanup(p512.clone());
+
+    xiangqix_engine::NnueWeights::new_deterministic_test_v2(384)
+        .save_to_file(&p384)
+        .expect("save .xqnn v2 L1=384 net");
+    xiangqix_engine::NnueWeights::new_deterministic_test_v2(512)
+        .save_to_file(&p512)
+        .expect("save .xqnn v2 L1=512 net");
+
+    assert_uci_evalfile_hot_swap_sequence(&[
+        ("v2_384", p384.clone()),
+        ("v2_512", p512),
+        ("v2_384_again", p384),
+    ]);
+}
+
+#[test]
+fn uci_evalfile_v3_hot_swap() {
+    struct TempCleanup(std::path::PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let p16 = std::env::temp_dir().join(format!("xiangqix_v3_384_16_{pid}.xqnn"));
+    let p32 = std::env::temp_dir().join(format!("xiangqix_v3_384_32_{pid}.xqnn"));
+    let _g16 = TempCleanup(p16.clone());
+    let _g32 = TempCleanup(p32.clone());
+
+    xiangqix_engine::NnueWeights::new_deterministic_test_v3(384, 16)
+        .save_to_file(&p16)
+        .expect("save .xqnn v3 384x16 net");
+    xiangqix_engine::NnueWeights::new_deterministic_test_v3(384, 32)
+        .save_to_file(&p32)
+        .expect("save .xqnn v3 384x32 net");
+
+    assert_uci_evalfile_hot_swap_sequence(&[
+        ("v3_384_16", p16.clone()),
+        ("v3_384_32", p32),
+        ("v3_384_16_again", p16),
+    ]);
 }

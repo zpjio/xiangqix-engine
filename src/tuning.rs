@@ -78,6 +78,26 @@ pub fn run_datagen(
     evalfile: Option<&str>,
     seed_base: u64,
 ) -> Result<(), String> {
+    run_datagen_with_openings(
+        games,
+        nodes_per_move,
+        concurrency,
+        out_path,
+        evalfile,
+        seed_base,
+        None,
+    )
+}
+
+pub fn run_datagen_with_openings(
+    games: usize,
+    nodes_per_move: u64,
+    concurrency: usize,
+    out_path: &str,
+    evalfile: Option<&str>,
+    seed_base: u64,
+    openings_path: Option<&str>,
+) -> Result<(), String> {
     let (use_nnue, shared_nnue) = match evalfile {
         Some(ef) if ef.eq_ignore_ascii_case("none") || ef.eq_ignore_ascii_case("hce") => {
             (false, None)
@@ -87,6 +107,29 @@ pub fn run_datagen(
             (true, Some(Arc::new(weights)))
         }
         _ => (true, None),
+    };
+
+    let openings: Option<Arc<Vec<Position>>> = if let Some(path) = openings_path {
+        let f = File::open(path)
+            .map_err(|e| format!("failed to open datagen openings '{path}': {e}"))?;
+        let reader = BufReader::new(f);
+        let mut parsed = Vec::new();
+        for line in reader.lines() {
+            let line = line.map_err(|e| format!("failed reading openings '{path}': {e}"))?;
+            let fen = line.split('|').next().unwrap_or("").trim();
+            if fen.is_empty() || fen.starts_with('#') {
+                continue;
+            }
+            if let Ok(pos) = Position::from_fen(fen) {
+                parsed.push(pos);
+            }
+        }
+        if parsed.is_empty() {
+            return Err(format!("no valid openings found in '{path}'"));
+        }
+        Some(Arc::new(parsed))
+    } else {
+        None
     };
 
     let workers = concurrency.clamp(1, 32).min(games.max(1));
@@ -103,6 +146,7 @@ pub fn run_datagen(
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let nnue_ref = shared_nnue.as_ref().map(Arc::clone);
+            let openings_ref = openings.as_ref().map(Arc::clone);
             let next_game = &next_game;
             let red_wins = &red_wins;
             let draws = &draws;
@@ -132,10 +176,44 @@ pub fn run_datagen(
                         break;
                     }
                     let opening_plies = 4 + (g_idx % 3);
-                    let mut pos = generate_opening_position(
-                        seed_base.wrapping_add(g_idx as u64),
-                        opening_plies,
-                    );
+                    let g_seed = seed_base.wrapping_add(g_idx as u64);
+                    let mut pos = if let Some(book) = openings_ref.as_deref() {
+                        if !g_idx.is_multiple_of(4) {
+                            let mut rng = SplitMix64(g_seed ^ 0x517c_c1b7_2722_0a95);
+                            let idx = rng.gen_range(book.len());
+                            let mut p = book[idx].clone();
+                            let mut list = MoveList::new();
+                            let extra_plies = 2 + (g_idx % 2);
+                            for _ in 0..extra_plies {
+                                generate_legal(&mut p, &mut list);
+                                if list.len == 0 {
+                                    break;
+                                }
+                                let mut safe = Vec::with_capacity(list.len);
+                                for &mv in list.as_slice() {
+                                    if !mv.is_capture() || see_ge(&p, mv, -150) {
+                                        safe.push(mv);
+                                    }
+                                }
+                                let mv = if safe.is_empty() {
+                                    list.moves[rng.gen_range(list.len)]
+                                } else {
+                                    safe[rng.gen_range(safe.len())]
+                                };
+                                p.make_move(mv);
+                            }
+                            generate_legal(&mut p, &mut list);
+                            if list.len > 0 && !p.is_in_check(p.side) {
+                                p
+                            } else {
+                                generate_opening_position(g_seed, opening_plies)
+                            }
+                        } else {
+                            generate_opening_position(g_seed, opening_plies)
+                        }
+                    } else {
+                        generate_opening_position(g_seed, opening_plies)
+                    };
                     engine.clear_hash();
 
                     let mut candidates: Vec<(String, i32)> = Vec::new();

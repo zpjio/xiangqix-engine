@@ -125,7 +125,6 @@ fn unpack_static_eval(data: u64) -> i16 {
 
 pub struct TranspositionTable {
     clusters: Vec<TTCluster>,
-    mask: usize,
     generation: AtomicU8,
 }
 
@@ -136,16 +135,18 @@ impl TranspositionTable {
         clusters.resize_with(len, TTCluster::default);
         Self {
             clusters,
-            mask: len - 1,
             generation: AtomicU8::new(0),
         }
     }
 
     fn calc_len(hash_mb: usize) -> usize {
         let clamped_mb = hash_mb.clamp(1, 4096);
-        let max_clusters = (clamped_mb * 1024 * 1024) / std::mem::size_of::<TTCluster>();
-        let shift = (usize::BITS - 1) - max_clusters.max(256).leading_zeros();
-        1usize << shift
+        ((clamped_mb * 1024 * 1024) / std::mem::size_of::<TTCluster>()).max(256)
+    }
+
+    #[inline]
+    fn cluster_index(&self, key: u64) -> usize {
+        (((key as u128) * (self.clusters.len() as u128)) >> 64) as usize
     }
 
     pub fn resize(&mut self, hash_mb: usize) {
@@ -153,7 +154,6 @@ impl TranspositionTable {
         if new_len != self.clusters.len() {
             self.clusters = Vec::with_capacity(new_len);
             self.clusters.resize_with(new_len, TTCluster::default);
-            self.mask = new_len - 1;
             self.generation.store(0, Ordering::Relaxed);
         } else {
             self.clear();
@@ -178,7 +178,7 @@ impl TranspositionTable {
 
     #[inline]
     pub fn prefetch(&self, key: u64) {
-        let idx = (key as usize) & self.mask;
+        let idx = self.cluster_index(key);
         let ptr = (&self.clusters[idx] as *const TTCluster).cast::<u8>();
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -198,7 +198,7 @@ impl TranspositionTable {
 
     #[inline]
     pub fn probe(&self, key: u64, ply: usize) -> Option<TTProbe> {
-        let idx = (key as usize) & self.mask;
+        let idx = self.cluster_index(key);
         let cluster = &self.clusters[idx];
         for entry in &cluster.entries {
             let data = entry.data.load(Ordering::Relaxed);
@@ -233,7 +233,7 @@ impl TranspositionTable {
         ply: usize,
         tt_pv: bool,
     ) {
-        let idx = (key as usize) & self.mask;
+        let idx = self.cluster_index(key);
         let cluster = &self.clusters[idx];
         let cur_gen = self.generation.load(Ordering::Relaxed);
 
@@ -330,13 +330,13 @@ mod tests {
     #[test]
     fn tt_4way_cluster_handles_collisions_and_preserves_move() {
         let tt = TranspositionTable::new(1);
-        let mask = tt.mask as u64;
+        let len = tt.clusters.len() as u128;
+        let base = (7u128 << 64).div_ceil(len) as u64;
         // Craft 5 distinct keys that map to cluster index 7
-        let k0 = 7u64;
-        let k1 = 7u64 | (mask + 1);
-        let k2 = 7u64 | ((mask + 1) * 2);
-        let k3 = 7u64 | ((mask + 1) * 3);
-        let k4 = 7u64 | ((mask + 1) * 4);
+        let [k0, k1, k2, k3, k4] = [base, base + 1, base + 2, base + 3, base + 4];
+        for k in [k0, k1, k2, k3, k4] {
+            assert_eq!(tt.cluster_index(k), 7);
+        }
 
         let mv = Move::new(
             Square::from_uci("h2").unwrap(),
