@@ -51,3 +51,11 @@ See [docs/architecture.md](docs/architecture.md).
 ## NNUE Weights
 
 All shipped `.xqnn` weights are self-trained from the engine's own datagen pipeline. No external engine code is linked or vendored. `training/`, `*.nnue`, and `*.xqnn` are git-ignored.
+
+## Weights Licensing
+
+The **source code** is licensed under `MIT OR Apache-2.0`. The **shipped weight files** (`.xqnn`, and their packaged `.xqpack` forms) are **data assets licensed separately** under `CC BY-NC 4.0`:
+
+- Non-commercial use (study, testing, engine development, UCI analysis) is freely permitted with attribution.
+- **Commercial use requires a commercial license** from the 象棋X / XiangqiX product line, delivered as `.xqpack` containers with per-license `key_id` management. Contact the project maintainers for terms.
+

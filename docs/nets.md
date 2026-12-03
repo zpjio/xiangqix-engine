@@ -2,6 +2,11 @@
 
 权重文件**不进 git 仓库**（避免二进制历史膨胀），统一挂 [GitHub Releases](https://github.com/zpjio/xiangqix-engine/releases) 附件分发。本清单是权重与版本的唯一对应表，发布新版本时在此追加一行并附 SHA256。
 
+## 授权说明
+
+- **源代码**：`MIT OR Apache-2.0` 双协议。
+- **权重文件**（`.xqnn` 及其 `.xqpack` 打包形态）：按 **CC BY-NC 4.0** 独立授权——非商业用途（研究、测试、引擎开发、UCI 分析）自由使用并署名；**商业使用需向象棋X产品线购买商业授权**（以 `.xqpack` 容器交付，含按 license 的 `key_id` 管理）。详见 README「Weights Licensing」一节。
+
 ## 使用方式
 
 ```bash
