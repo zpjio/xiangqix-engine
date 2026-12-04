@@ -48,6 +48,7 @@ NUM_FEATURES = NUM_BUCKETS * FEATURES_PER_BUCKET  # 7560
 L1_SIZE = 256
 SUPPORTED_L1_SIZES = (256, 384, 512)
 V2_L1_SIZES = (384, 512)
+V4_L1_SIZES = (128, 256, 384, 512, 768, 1024)
 V2_L2_OUT = 16
 V2_L3_IN = V2_L2_OUT * 2
 V3_L2_SIZES = (16, 32)
@@ -60,6 +61,7 @@ XQNN_MAGIC = b"XQNN"
 XQNN_VERSION = 1
 XQNN_VERSION_V2 = 2
 XQNN_VERSION_V3 = 3
+XQNN_VERSION_V4 = 4
 
 
 def xqnn_v1_file_len(l1_size: int) -> int:
@@ -521,8 +523,8 @@ class HalfKaPairwiseMlpNet(nn.Module):
         use_psqt: bool = False,
     ) -> None:
         super().__init__()
-        if l1_size not in V2_L1_SIZES:
-            raise ValueError(f"unsupported deep l1_size={l1_size}, expected one of {V2_L1_SIZES}")
+        if l1_size not in V4_L1_SIZES:
+            raise ValueError(f"unsupported deep l1_size={l1_size}, expected one of {V4_L1_SIZES}")
         if l2_size not in V3_L2_SIZES:
             raise ValueError(f"unsupported deep l2_size={l2_size}, expected one of {V3_L2_SIZES}")
         self.l1_size = l1_size
@@ -843,7 +845,7 @@ def quantized_eval_fen(
 def export_xqnn_deep(
     model: HalfKaPairwiseMlpNet, out_path: pathlib.Path, version: int
 ) -> Tuple[np.ndarray, ...]:
-    is_v3 = version == XQNN_VERSION_V3
+    has_psqt = version in (XQNN_VERSION_V3, XQNN_VERSION_V4)
     with torch.no_grad():
         l1_b_f = model.l1_bias.detach().cpu().numpy().clip(-120.0, 120.0)
         l1_w_f = model.ft.weight[:NUM_FEATURES].detach().cpu().numpy()
@@ -857,7 +859,7 @@ def export_xqnn_deep(
         l3_w_f = model.l3_weight.detach().cpu().numpy().clip(-511.0, 511.0)
         l3_b_f = model.l3_bias.detach().cpu().numpy()
         psqt_q = None
-        if is_v3:
+        if has_psqt:
             assert model.psqt is not None
             max_psqt = 32767.0 / float(V2_OUT_SCALE)
             psqt_f = model.psqt.weight[:NUM_FEATURES].detach().cpu().numpy()
@@ -873,7 +875,7 @@ def export_xqnn_deep(
     l3_weights_q = clamp_to_i16(l3_w_f * QB)
     l3_bias_q = np.rint(l3_b_f * V2_OUT_SCALE).astype("<i4")
 
-    out_field = NUM_OUTPUT_BUCKETS | ((model.l2_size << 16) if is_v3 else 0)
+    out_field = NUM_OUTPUT_BUCKETS | ((model.l2_size << 16) if has_psqt else 0)
     header = struct.pack(
         "<4s8I",
         XQNN_MAGIC,
@@ -899,13 +901,15 @@ def export_xqnn_deep(
     checksum = fnv1a_64(payload)
     blob = payload + struct.pack("<Q", checksum)
     expected_len = (
-        xqnn_v3_file_len(model.l1_size, model.l2_size) if is_v3 else xqnn_v2_file_len(model.l1_size)
+        xqnn_v3_file_len(model.l1_size, model.l2_size)
+        if has_psqt
+        else xqnn_v2_file_len(model.l1_size)
     )
     assert len(blob) == expected_len, f"unexpected size {len(blob)} != {expected_len}"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
-    if is_v3:
+    if has_psqt:
         assert psqt_q is not None
         return l1_bias_q, l1_weights_q, psqt_q, l2_weights_q, l2_bias_q, l3_weights_q, l3_bias_q
     return l1_bias_q, l1_weights_q, l2_weights_q, l2_bias_q, l3_weights_q, l3_bias_q
@@ -917,6 +921,10 @@ def export_xqnn_v2(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple
 
 def export_xqnn_v3(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
     return export_xqnn_deep(model, out_path, XQNN_VERSION_V3)
+
+
+def export_xqnn_v4(model: HalfKaPairwiseMlpNet, out_path: pathlib.Path) -> Tuple[np.ndarray, ...]:
+    return export_xqnn_deep(model, out_path, XQNN_VERSION_V4)
 
 
 def quantized_eval_fen_deep(
@@ -1015,10 +1023,10 @@ def evaluate_quantized_val(
     l1_w_t = torch.from_numpy(l1_w_pad).to(device=device, dtype=torch.float32)
     l1_b_t = torch.from_numpy(l1_b_q).to(device=device, dtype=torch.float32)
 
-    is_deep = arch in ("v2", "v3")
+    is_deep = arch in ("v2", "v3", "v4")
     psqt_t = None
     if is_deep:
-        if arch == "v3":
+        if arch in ("v3", "v4"):
             _, _, psqt_q, l2_w_q, l2_b_q, l3_w_q, l3_b_q = q_params
             psqt_pad = np.vstack([psqt_q, np.zeros((1, NUM_OUTPUT_BUCKETS), dtype=psqt_q.dtype)])
             psqt_t = torch.from_numpy(psqt_pad).to(device=device, dtype=torch.float32)
@@ -1141,23 +1149,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out", required=True, help="Output .xqnn file path")
     p.add_argument(
         "--arch",
-        choices=["v1", "v2", "v3"],
+        choices=["v1", "v2", "v3", "v4"],
         default="v1",
-        help="Network head architecture: v1 (SCReLU), v2 (Pairwise + i8 Dual MLP), or v3 (v2 + 8-bucket PSQT + L2∈{16,32})",
+        help="Network head architecture: v1 (SCReLU), v2 (Pairwise + i8 Dual MLP), v3 (v2 + PSQT + L2∈{16,32}), or v4 (unified L1∈{128..1024} + PSQT + L2∈{16,32})",
     )
     p.add_argument(
         "--l1-size",
         type=int,
         default=L1_SIZE,
-        choices=list(SUPPORTED_L1_SIZES),
-        help="Hidden accumulator width L1 per perspective (256/384/512 for v1; 384/512 for v2/v3)",
+        choices=list(V4_L1_SIZES),
+        help="Hidden accumulator width L1 per perspective (256/384/512 for v1; 384/512 for v2/v3; 128/256/384/512/768/1024 for v4)",
     )
     p.add_argument(
         "--l2-size",
         type=int,
         default=V2_L2_OUT,
         choices=list(V3_L2_SIZES),
-        help="Deep L2 width for --arch v3 (16 or 32; must be 16 for --arch v2)",
+        help="Deep L2 width for --arch v3/v4 (16 or 32; must be 16 for --arch v2)",
     )
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument(
@@ -1241,6 +1249,10 @@ def main() -> int:
     args = parse_args()
     if args.arch == "v2" and args.l2_size != V2_L2_OUT:
         raise ValueError(f"--arch v2 requires --l2-size {V2_L2_OUT}, got {args.l2_size}")
+    if args.arch == "v1" and args.l1_size not in SUPPORTED_L1_SIZES:
+        raise ValueError(f"--arch v1 requires --l1-size in {SUPPORTED_L1_SIZES}, got {args.l1_size}")
+    if args.arch in ("v2", "v3") and args.l1_size not in V2_L1_SIZES:
+        raise ValueError(f"--arch {args.arch} requires --l1-size in {V2_L1_SIZES}, got {args.l1_size}")
     legacy_prefix_n = 0
     legacy_prefix_weight = 1.0
     if args.legacy_prefix_weight:
@@ -1403,12 +1415,12 @@ def main() -> int:
                 res_val = res_val.to(device)
                 has_cp_val = has_cp_val.to(device)
 
-        if args.arch in ("v2", "v3"):
+        if args.arch in ("v2", "v3", "v4"):
             model: nn.Module = HalfKaPairwiseMlpNet(
                 use_factorizer=args.factorizer,
                 l1_size=args.l1_size,
                 l2_size=args.l2_size,
-                use_psqt=(args.arch == "v3"),
+                use_psqt=(args.arch in ("v3", "v4")),
             ).to(device)
         else:
             model = HalfKaScreluNet(use_factorizer=args.factorizer, l1_size=args.l1_size).to(device)
@@ -1505,7 +1517,7 @@ def main() -> int:
         swa_count = 0
         qat_start_epoch = (
             args.epochs - args.qat_epochs + 1
-            if (args.arch in ("v2", "v3") and args.qat_epochs > 0)
+            if (args.arch in ("v2", "v3", "v4") and args.qat_epochs > 0)
             else args.epochs + 1
         )
         final_qat = False
@@ -1622,7 +1634,10 @@ def main() -> int:
             log(f"saved checkpoint {ckpt_p}")
 
         out_path = pathlib.Path(args.out)
-        if args.arch == "v3":
+        if args.arch == "v4":
+            q_params = export_xqnn_v4(model, out_path)
+            file_len = xqnn_v3_file_len(args.l1_size, args.l2_size)
+        elif args.arch == "v3":
             q_params = export_xqnn_v3(model, out_path)
             file_len = xqnn_v3_file_len(args.l1_size, args.l2_size)
         elif args.arch == "v2":
@@ -1706,7 +1721,7 @@ def main() -> int:
                 ("b7_pc32", "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"),
             ]
             for label, fen in test_fens:
-                if args.arch == "v3":
+                if args.arch in ("v3", "v4"):
                     py_cp = quantized_eval_fen_v3(fen, *q_params)
                 elif args.arch == "v2":
                     py_cp = quantized_eval_fen_v2(fen, *q_params)
