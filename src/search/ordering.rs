@@ -53,11 +53,23 @@ fn threat_pair(from_sq: usize, to_idx: usize, opp_threats: Bitboard) -> (usize, 
 }
 
 pub const LOW_PLY_HIST_DEPTH: usize = 4;
+pub const PAWN_HIST_SIZE: usize = 512;
+pub const PAWN_HIST_MASK: usize = PAWN_HIST_SIZE - 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContPlies {
+    pub prev1: Option<(usize, usize)>,
+    pub prev2: Option<(usize, usize)>,
+    pub prev3: Option<(usize, usize)>,
+    pub prev4: Option<(usize, usize)>,
+    pub prev6: Option<(usize, usize)>,
+}
 
 #[derive(Clone)]
 pub struct SearchHeuristics {
     pub killers: [[Move; 2]; MAX_PLY],
     pub history: [[[[i16; 2]; 2]; NUM_SQUARES]; NUM_PIECES],
+    pub pawn_history: Box<[[[i16; NUM_SQUARES]; NUM_PIECES]]>,
     pub low_ply_history: [[[i16; NUM_SQUARES]; NUM_PIECES]; LOW_PLY_HIST_DEPTH],
     pub countermoves: [[Move; NUM_SQUARES]; NUM_PIECES],
     pub cap_history: [[[i32; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES],
@@ -78,6 +90,8 @@ impl SearchHeuristics {
         Self {
             killers: [[Move::NONE; 2]; MAX_PLY],
             history: [[[[0; 2]; 2]; NUM_SQUARES]; NUM_PIECES],
+            pawn_history: vec![[[0i16; NUM_SQUARES]; NUM_PIECES]; PAWN_HIST_SIZE]
+                .into_boxed_slice(),
             low_ply_history: [[[0; NUM_SQUARES]; NUM_PIECES]; LOW_PLY_HIST_DEPTH],
             countermoves: [[Move::NONE; NUM_SQUARES]; NUM_PIECES],
             cap_history: [[[0; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES],
@@ -91,6 +105,7 @@ impl SearchHeuristics {
     pub fn clear(&mut self) {
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.history = [[[[0; 2]; 2]; NUM_SQUARES]; NUM_PIECES];
+        self.pawn_history.fill([[0i16; NUM_SQUARES]; NUM_PIECES]);
         self.low_ply_history = [[[0; NUM_SQUARES]; NUM_PIECES]; LOW_PLY_HIST_DEPTH];
         self.countermoves = [[Move::NONE; NUM_SQUARES]; NUM_PIECES];
         self.cap_history = [[[0; NUM_PIECE_KINDS]; NUM_SQUARES]; NUM_PIECES];
@@ -108,6 +123,13 @@ impl SearchHeuristics {
                     for v in ft_row.iter_mut() {
                         *v /= 2;
                     }
+                }
+            }
+        }
+        for sh_row in self.pawn_history.iter_mut() {
+            for piece_row in sh_row.iter_mut() {
+                for v in piece_row.iter_mut() {
+                    *v /= 2;
                 }
             }
         }
@@ -182,28 +204,31 @@ impl SearchHeuristics {
     #[allow(clippy::too_many_arguments)]
     pub fn quiet_history_score(
         &self,
+        struct_hash: u64,
         piece_idx: usize,
         from_sq: usize,
         to_idx: usize,
         opp_threats: Bitboard,
-        prev1: Option<(usize, usize)>,
-        prev2: Option<(usize, usize)>,
-        prev4: Option<(usize, usize)>,
+        cont: ContPlies,
     ) -> i32 {
         let (ft, tt) = threat_pair(from_sq, to_idx, opp_threats);
+        let ph =
+            self.pawn_history[(struct_hash as usize) & PAWN_HIST_MASK][piece_idx][to_idx] as i32;
         2 * (self.history[piece_idx][to_idx][ft][tt] as i32)
-            + self.cont_hist_get(prev1, piece_idx, to_idx)
-            + self.cont_hist_get(prev2, piece_idx, to_idx)
-            + self.cont_hist_get(prev4, piece_idx, to_idx) / 2
+            + ph
+            + self.cont_hist_get(cont.prev1, piece_idx, to_idx)
+            + self.cont_hist_get(cont.prev2, piece_idx, to_idx)
+            + self.cont_hist_get(cont.prev3, piece_idx, to_idx) / 2
+            + self.cont_hist_get(cont.prev4, piece_idx, to_idx) / 2
+            + self.cont_hist_get(cont.prev6, piece_idx, to_idx) / 4
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn update_quiet_history(
         &mut self,
-        prev1: Option<(usize, usize)>,
-        prev2: Option<(usize, usize)>,
-        prev4: Option<(usize, usize)>,
+        struct_hash: u64,
+        cont: ContPlies,
         piece_idx: usize,
         from_sq: usize,
         to_idx: usize,
@@ -211,9 +236,15 @@ impl SearchHeuristics {
         bonus: i32,
     ) {
         self.update_history(piece_idx, from_sq, to_idx, opp_threats, bonus);
-        self.update_cont_history(prev1, piece_idx, to_idx, bonus);
-        self.update_cont_history(prev2, piece_idx, to_idx, bonus);
-        self.update_cont_history(prev4, piece_idx, to_idx, bonus / 2);
+        apply_history_i16(
+            &mut self.pawn_history[(struct_hash as usize) & PAWN_HIST_MASK][piece_idx][to_idx],
+            bonus,
+        );
+        self.update_cont_history(cont.prev1, piece_idx, to_idx, bonus);
+        self.update_cont_history(cont.prev2, piece_idx, to_idx, bonus);
+        self.update_cont_history(cont.prev3, piece_idx, to_idx, bonus / 2);
+        self.update_cont_history(cont.prev4, piece_idx, to_idx, bonus / 2);
+        self.update_cont_history(cont.prev6, piece_idx, to_idx, bonus / 4);
     }
 
     #[inline]
@@ -330,7 +361,6 @@ fn score_ordered_capture(
     (good_capture, score)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn score_moves(
     pos: &Position,
     list: &MoveList,
@@ -338,9 +368,7 @@ pub fn score_moves(
     tt_move: Move,
     heuristics: &SearchHeuristics,
     ply: usize,
-    prev_move_info: Option<(usize, usize)>,
-    prev2_move_info: Option<(usize, usize)>,
-    prev4_move_info: Option<(usize, usize)>,
+    cont: ContPlies,
 ) {
     let k1 = if ply < MAX_PLY {
         heuristics.killers[ply][0]
@@ -352,7 +380,8 @@ pub fn score_moves(
     } else {
         Move::NONE
     };
-    let cm = prev_move_info
+    let cm = cont
+        .prev1
         .map(|(p_idx, to_idx)| heuristics.countermoves[p_idx][to_idx])
         .unwrap_or(Move::NONE);
     let threats = pos.attacked_squares_by(pos.side.opposite());
@@ -373,13 +402,12 @@ pub fn score_moves(
         } else {
             let mover = pos.piece_at(mv.from_sq()).expect("mover exists");
             scores[i] = heuristics.quiet_history_score(
+                pos.struct_hash,
                 mover.index(),
                 mv.from_sq().index(),
                 mv.to_sq().index(),
                 threats,
-                prev_move_info,
-                prev2_move_info,
-                prev4_move_info,
+                cont,
             );
         }
     }
@@ -451,9 +479,7 @@ pub struct MovePicker {
     killer1: Move,
     killer2: Move,
     countermove: Move,
-    prev1: Option<(usize, usize)>,
-    prev2: Option<(usize, usize)>,
-    prev4: Option<(usize, usize)>,
+    cont: ContPlies,
     opp_threats: Option<Bitboard>,
     moves: MoveList,
     scores: [i32; MAX_MOVES],
@@ -464,15 +490,12 @@ pub struct MovePicker {
 }
 
 impl MovePicker {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tt_move: Move,
         excluded: Move,
         heuristics: &SearchHeuristics,
         ply: usize,
-        prev1: Option<(usize, usize)>,
-        prev2: Option<(usize, usize)>,
-        prev4: Option<(usize, usize)>,
+        cont: ContPlies,
         in_check: bool,
     ) -> Self {
         let (killer1, killer2) = if ply < MAX_PLY {
@@ -480,7 +503,8 @@ impl MovePicker {
         } else {
             (Move::NONE, Move::NONE)
         };
-        let countermove = prev1
+        let countermove = cont
+            .prev1
             .map(|(p_idx, to_idx)| heuristics.countermoves[p_idx][to_idx])
             .unwrap_or(Move::NONE);
         Self {
@@ -492,9 +516,7 @@ impl MovePicker {
             killer1,
             killer2,
             countermove,
-            prev1,
-            prev2,
-            prev4,
+            cont,
             opp_threats: None,
             moves: MoveList::new(),
             scores: [0i32; MAX_MOVES],
@@ -551,11 +573,14 @@ impl MovePicker {
                             700_000
                         } else {
                             let mover = pos.piece_at(mv.from_sq()).expect("mover exists");
-                            let m_idx = mover.index();
-                            let to_idx = mv.to_sq().index();
-                            2 * (heuristics.history[m_idx][to_idx][0][0] as i32)
-                                + heuristics.cont_hist_get(self.prev1, m_idx, to_idx)
-                                + heuristics.cont_hist_get(self.prev2, m_idx, to_idx)
+                            heuristics.quiet_history_score(
+                                pos.struct_hash,
+                                mover.index(),
+                                mv.from_sq().index(),
+                                mv.to_sq().index(),
+                                Bitboard::EMPTY,
+                                self.cont,
+                            )
                         };
                         self.moves.moves[e_len] = mv;
                         self.scores[e_len] = score;
@@ -671,13 +696,12 @@ impl MovePicker {
                         let mover = pos.piece_at(mv.from_sq()).expect("mover exists");
                         self.moves.moves[q_len] = mv;
                         self.scores[q_len] = heuristics.quiet_history_score(
+                            pos.struct_hash,
                             mover.index(),
                             mv.from_sq().index(),
                             mv.to_sq().index(),
                             threats,
-                            self.prev1,
-                            self.prev2,
-                            self.prev4,
+                            self.cont,
                         ) + heuristics.low_ply_hist_get(
                             self.ply,
                             mover.index(),
@@ -756,9 +780,10 @@ mod tests {
                 excluded,
                 &heuristics,
                 2,
-                Some((0, 0)),
-                None,
-                None,
+                ContPlies {
+                    prev1: Some((0, 0)),
+                    ..ContPlies::default()
+                },
                 false,
             );
             let mut picked = Vec::new();
@@ -801,7 +826,7 @@ mod tests {
             let excluded = legal.as_slice().get(1).copied().unwrap_or(Move::NONE);
             let heuristics = SearchHeuristics::new();
             let mut picker =
-                MovePicker::new(tt_mv, excluded, &heuristics, 1, None, None, None, true);
+                MovePicker::new(tt_mv, excluded, &heuristics, 1, ContPlies::default(), true);
             let mut picked = Vec::new();
             while let Some((mv, sc)) = picker.next(&pos, &heuristics) {
                 picked.push((mv, sc));

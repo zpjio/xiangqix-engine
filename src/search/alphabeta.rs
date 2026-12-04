@@ -13,7 +13,7 @@ use crate::movegen::{
 use crate::position::{Position, RepetitionKind};
 use crate::search::human::{pick_human_line, HumanProfile, DEFAULT_UCI_ELO};
 use crate::search::ordering::{
-    pick_next, score_captures, score_moves, MovePicker, SearchHeuristics,
+    pick_next, score_captures, score_moves, ContPlies, MovePicker, SearchHeuristics,
 };
 use crate::search::params::SearchParams;
 use crate::search::see::{piece_see_value, see_ge};
@@ -1722,9 +1722,7 @@ impl<'a> SearchWorker<'a> {
             tt_move,
             self.heuristics,
             0,
-            None,
-            None,
-            None,
+            ContPlies::default(),
         );
         if !pv_hint.is_none() {
             for (i, &mv) in moves.as_slice().iter().enumerate() {
@@ -1909,7 +1907,7 @@ impl<'a> SearchWorker<'a> {
             && singular_excluded.is_none()
             && (pv_node || cut_node)
         {
-            depth -= 1;
+            depth -= 1 + i32::from(depth >= 8 && !pv_node);
         }
         let tt_pv = pv_node || tt_hit.is_some_and(|h| h.tt_pv);
 
@@ -1923,10 +1921,24 @@ impl<'a> SearchWorker<'a> {
         } else {
             None
         };
-        let prev4_info = if ply > 3 {
-            self.prev_moves[ply - 4]
-        } else {
-            None
+        let cont = ContPlies {
+            prev1: prev_info,
+            prev2: prev2_info,
+            prev3: if ply > 2 {
+                self.prev_moves[ply - 3]
+            } else {
+                None
+            },
+            prev4: if ply > 3 {
+                self.prev_moves[ply - 4]
+            } else {
+                None
+            },
+            prev6: if ply > 5 {
+                self.prev_moves[ply - 6]
+            } else {
+                None
+            },
         };
 
         let tt_eval = tt_hit
@@ -1980,7 +1992,7 @@ impl<'a> SearchWorker<'a> {
         if !pv_node
             && !in_check
             && singular_excluded.is_none()
-            && depth <= 6
+            && depth <= 7
             && beta.abs() < MATE_THRESHOLD
             && (depth >= 2 || pos.has_attacking_material(pos.side))
         {
@@ -2129,9 +2141,7 @@ impl<'a> SearchWorker<'a> {
             singular_excluded,
             self.heuristics,
             ply,
-            prev_info,
-            prev2_info,
-            prev4_info,
+            cont,
             in_check,
         );
 
@@ -2165,13 +2175,12 @@ impl<'a> SearchWorker<'a> {
                     (
                         0,
                         self.heuristics.quiet_history_score(
+                            pos.struct_hash,
                             moved_piece.index(),
                             mv.from_sq().index(),
                             mv.to_sq().index(),
                             picker.opp_threats().unwrap_or(Bitboard::EMPTY),
-                            prev_info,
-                            prev2_info,
-                            prev4_info,
+                            cont,
                         ),
                     )
                 }
@@ -2191,7 +2200,7 @@ impl<'a> SearchWorker<'a> {
                     prune_move = depth <= 5
                         && !see_ge(pos, mv, -self.params.cap_see_mul * depth - cap_hist / 64);
                 } else if mv_score < 700_000 {
-                    let lmp = depth <= 5
+                    let lmp = depth <= 7
                         && (quiet_len as i32) >= (3 + depth * depth) / (2 - i32::from(improving));
                     let fp = depth <= 6
                         && alpha.abs() < MATE_THRESHOLD
@@ -2294,7 +2303,12 @@ impl<'a> SearchWorker<'a> {
                 )
             } else {
                 let mut reduction = 0;
-                if depth >= 3 && legal_count > 2 && !in_check && !is_cap && !gives_check {
+                if depth >= 3
+                    && legal_count > 2
+                    && !in_check
+                    && !is_cap
+                    && (!gives_check || (!pv_node && quiet_hist < -1024))
+                {
                     let mut r_fp = self.lmr[depth.min(63) as usize][legal_count.min(63)];
                     if tt_pv {
                         r_fp -= 1024 + 256 * i32::from(pv_node);
@@ -2324,6 +2338,9 @@ impl<'a> SearchWorker<'a> {
                     }
                     r_fp -= ((quiet_hist as i64 * 1024) / (self.params.lmr_hist_div.max(1) as i64))
                         .clamp(-2304, 2304) as i32;
+                    if gives_check {
+                        r_fp /= 2;
+                    }
                     reduction = ((r_fp + 512) >> 10).clamp(0, (new_depth - 1).max(0));
                 } else if is_cap
                     && mv_score < 0
@@ -2425,9 +2442,8 @@ impl<'a> SearchWorker<'a> {
                             let threats = picker.ensure_opp_threats(pos);
                             self.heuristics.record_killer(ply, mv);
                             self.heuristics.update_quiet_history(
-                                prev_info,
-                                prev2_info,
-                                prev4_info,
+                                pos.struct_hash,
+                                cont,
                                 moved_piece.index(),
                                 mv.from_sq().index(),
                                 mv.to_sq().index(),
@@ -2442,9 +2458,8 @@ impl<'a> SearchWorker<'a> {
                             );
                             for q in 0..(quiet_len.saturating_sub(1)) {
                                 self.heuristics.update_quiet_history(
-                                    prev_info,
-                                    prev2_info,
-                                    prev4_info,
+                                    pos.struct_hash,
+                                    cont,
                                     quiet_pieces[q],
                                     quiet_froms[q],
                                     quiet_tried[q].to_sq().index(),
