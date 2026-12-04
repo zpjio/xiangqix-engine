@@ -158,6 +158,8 @@ struct WorkerState {
     heuristics: SearchHeuristics,
     acc_stack: Vec<LazyAccEntry>,
     finny: Box<FinnyTable>,
+    small_acc_stack: Vec<LazyAccEntry>,
+    small_finny: Box<FinnyTable>,
     last_nnue_ptr: usize,
 }
 
@@ -167,6 +169,8 @@ impl WorkerState {
             heuristics: SearchHeuristics::new(),
             acc_stack: vec![LazyAccEntry::empty(); MAX_PLY + 2],
             finny: Box::new(FinnyTable::new()),
+            small_acc_stack: vec![LazyAccEntry::empty(); MAX_PLY + 2],
+            small_finny: Box::new(FinnyTable::new()),
             last_nnue_ptr: 0,
         }
     }
@@ -297,6 +301,7 @@ impl WorkerPool {
                         if cur_clear != last_clear_epoch {
                             state.heuristics.clear();
                             state.finny.reset();
+                            state.small_finny.reset();
                             state.last_nnue_ptr = 0;
                             last_clear_epoch = cur_clear;
                             last_finny_epoch = cur_finny;
@@ -304,6 +309,7 @@ impl WorkerPool {
                             state.heuristics.decay_history();
                             if cur_finny != last_finny_epoch {
                                 state.finny.reset();
+                                state.small_finny.reset();
                                 state.last_nnue_ptr = 0;
                                 last_finny_epoch = cur_finny;
                             }
@@ -313,12 +319,17 @@ impl WorkerPool {
                         let active_nnue = job.active_nnue.as_deref();
                         prepare_acc_stack(&h_pos, active_nnue, &mut state);
                         let finny = active_nnue.is_some().then_some(&mut *state.finny);
+                        let small_finny = active_nnue
+                            .is_some_and(NnueWeights::has_small_net)
+                            .then_some(&mut *state.small_finny);
                         let mut worker = SearchWorker {
                             tt: job.tt.as_ref(),
                             heuristics: &mut state.heuristics,
                             active_nnue,
                             acc_stack: &mut state.acc_stack,
                             finny,
+                            small_acc_stack: &mut state.small_acc_stack,
+                            small_finny,
                             lmr: job.lmr.as_ref(),
                             params: job.params,
                             contempt: job.contempt,
@@ -474,6 +485,8 @@ struct SearchWorker<'a> {
     active_nnue: Option<&'a NnueWeights>,
     acc_stack: &'a mut [LazyAccEntry],
     finny: Option<&'a mut FinnyTable>,
+    small_acc_stack: &'a mut [LazyAccEntry],
+    small_finny: Option<&'a mut FinnyTable>,
     lmr: &'a [[i32; 64]; 64],
     params: SearchParams,
     contempt: i32,
@@ -519,6 +532,7 @@ impl SearchEngine {
 
     fn reset_finny_tables(&mut self) {
         self.main_state.finny.reset();
+        self.main_state.small_finny.reset();
         self.main_state.last_nnue_ptr = 0;
         self.worker_pool.bump_finny_reset_epoch();
     }
@@ -654,6 +668,7 @@ impl SearchEngine {
         self.tt.clear();
         self.main_state.heuristics.clear();
         self.main_state.finny.reset();
+        self.main_state.small_finny.reset();
         self.main_state.last_nnue_ptr = 0;
         self.worker_pool.bump_clear_epoch();
     }
@@ -896,12 +911,17 @@ impl SearchEngine {
             let main_state = &mut self.main_state;
             prepare_acc_stack(&work_pos, active_nnue, main_state);
             let finny = active_nnue.is_some().then_some(&mut *main_state.finny);
+            let small_finny = active_nnue
+                .is_some_and(NnueWeights::has_small_net)
+                .then_some(&mut *main_state.small_finny);
             let mut worker = SearchWorker {
                 tt: self.tt.as_ref(),
                 heuristics: &mut main_state.heuristics,
                 active_nnue,
                 acc_stack: &mut main_state.acc_stack,
                 finny,
+                small_acc_stack: &mut main_state.small_acc_stack,
+                small_finny,
                 lmr: self.lmr_table.as_ref(),
                 params,
                 contempt,
@@ -1324,6 +1344,7 @@ fn prepare_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>, state: &
     let cur_ptr = active_nnue.map_or(0, |w| (w as *const NnueWeights) as usize);
     if state.last_nnue_ptr != cur_ptr {
         state.finny.reset();
+        state.small_finny.reset();
         state.last_nnue_ptr = cur_ptr;
     }
     if let Some(w) = active_nnue {
@@ -1334,6 +1355,90 @@ fn prepare_acc_stack(pos: &Position, active_nnue: Option<&NnueWeights>, state: &
             .acc
             .refresh_perspective_cached(pos, Color::Black, w, &mut state.finny);
         state.acc_stack[0].computed = [true, true];
+        if let Some(small) = w.small_net() {
+            state.small_acc_stack[0].acc.refresh_perspective_cached(
+                pos,
+                Color::Red,
+                small,
+                &mut state.small_finny,
+            );
+            state.small_acc_stack[0].acc.refresh_perspective_cached(
+                pos,
+                Color::Black,
+                small,
+                &mut state.small_finny,
+            );
+            state.small_acc_stack[0].computed = [true, true];
+        }
+    }
+}
+
+#[inline]
+fn ensure_acc_computed(
+    acc_stack: &mut [LazyAccEntry],
+    mut finny: Option<&mut FinnyTable>,
+    pos: &Position,
+    ply: usize,
+    w: &NnueWeights,
+) {
+    for persp in [Color::Red, Color::Black] {
+        let p_idx = persp.index();
+        if acc_stack[ply].computed[p_idx] {
+            continue;
+        }
+
+        let mut base = ply;
+        let mut need_refresh = false;
+        while base > 0 && !acc_stack[base].computed[p_idx] {
+            let d = acc_stack[base].delta;
+            if !d.is_null && d.moved.kind() == PieceKind::King && d.moved.color() == persp {
+                need_refresh = true;
+                break;
+            }
+            base -= 1;
+        }
+
+        if need_refresh || !acc_stack[base].computed[p_idx] {
+            if let Some(f) = finny.as_deref_mut() {
+                acc_stack[ply]
+                    .acc
+                    .refresh_perspective_cached(pos, persp, w, f);
+            } else {
+                acc_stack[ply].acc.refresh_perspective(pos, persp, w);
+            }
+            acc_stack[ply].computed[p_idx] = true;
+            continue;
+        }
+
+        let mut src_idx = base;
+        for cur in (base + 1)..=ply {
+            let d = acc_stack[cur].delta;
+            if d.is_null && cur < ply {
+                continue;
+            }
+            let (left, right) = acc_stack.split_at_mut(cur);
+            let prev_entry = &left[src_idx];
+            let cur_entry = &mut right[0];
+            if d.is_null {
+                cur_entry.acc.v[p_idx][..w.l1_size]
+                    .copy_from_slice(&prev_entry.acc.v[p_idx][..w.l1_size]);
+                cur_entry.acc.psqt[p_idx] = prev_entry.acc.psqt[p_idx];
+                cur_entry.acc.bucket[p_idx] = prev_entry.acc.bucket[p_idx];
+                cur_entry.acc.mirror_h[p_idx] = prev_entry.acc.mirror_h[p_idx];
+            } else {
+                cur_entry.acc.apply_non_king_delta_perspective(
+                    &prev_entry.acc,
+                    persp,
+                    d.moved,
+                    d.from,
+                    d.to,
+                    d.captured,
+                    w,
+                );
+            }
+            cur_entry.computed[p_idx] = true;
+            src_idx = cur;
+        }
     }
 }
 
@@ -1347,94 +1452,64 @@ impl<'a> SearchWorker<'a> {
         to: Square,
         captured: Option<Piece>,
     ) {
-        if self.active_nnue.is_some() {
-            let entry = &mut self.acc_stack[ply + 1];
-            entry.delta = AccDelta {
+        if let Some(w) = self.active_nnue {
+            let delta = AccDelta {
                 moved,
                 from,
                 to,
                 captured,
                 is_null: false,
             };
+            let entry = &mut self.acc_stack[ply + 1];
+            entry.delta = delta;
             entry.computed = [false, false];
+            if w.has_small_net() {
+                let s_entry = &mut self.small_acc_stack[ply + 1];
+                s_entry.delta = delta;
+                s_entry.computed = [false, false];
+            }
         }
     }
 
     #[inline]
     fn push_nnue_null(&mut self, ply: usize) {
-        if self.active_nnue.is_some() {
+        if let Some(w) = self.active_nnue {
             let entry = &mut self.acc_stack[ply + 1];
             entry.delta.is_null = true;
             entry.computed = [false, false];
+            if w.has_small_net() {
+                let s_entry = &mut self.small_acc_stack[ply + 1];
+                s_entry.delta.is_null = true;
+                s_entry.computed = [false, false];
+            }
         }
     }
 
     #[inline]
     fn ensure_nnue_computed(&mut self, pos: &Position, ply: usize, w: &NnueWeights) {
-        for persp in [Color::Red, Color::Black] {
-            let p_idx = persp.index();
-            if self.acc_stack[ply].computed[p_idx] {
-                continue;
-            }
-
-            let mut base = ply;
-            let mut need_refresh = false;
-            while base > 0 && !self.acc_stack[base].computed[p_idx] {
-                let d = self.acc_stack[base].delta;
-                if !d.is_null && d.moved.kind() == PieceKind::King && d.moved.color() == persp {
-                    need_refresh = true;
-                    break;
-                }
-                base -= 1;
-            }
-
-            if need_refresh || !self.acc_stack[base].computed[p_idx] {
-                if let Some(finny) = self.finny.as_deref_mut() {
-                    self.acc_stack[ply]
-                        .acc
-                        .refresh_perspective_cached(pos, persp, w, finny);
-                } else {
-                    self.acc_stack[ply].acc.refresh_perspective(pos, persp, w);
-                }
-                self.acc_stack[ply].computed[p_idx] = true;
-                continue;
-            }
-
-            let mut src_idx = base;
-            for cur in (base + 1)..=ply {
-                let d = self.acc_stack[cur].delta;
-                if d.is_null && cur < ply {
-                    continue;
-                }
-                let (left, right) = self.acc_stack.split_at_mut(cur);
-                let prev_entry = &left[src_idx];
-                let cur_entry = &mut right[0];
-                if d.is_null {
-                    cur_entry.acc.v[p_idx][..w.l1_size]
-                        .copy_from_slice(&prev_entry.acc.v[p_idx][..w.l1_size]);
-                    cur_entry.acc.psqt[p_idx] = prev_entry.acc.psqt[p_idx];
-                    cur_entry.acc.bucket[p_idx] = prev_entry.acc.bucket[p_idx];
-                    cur_entry.acc.mirror_h[p_idx] = prev_entry.acc.mirror_h[p_idx];
-                } else {
-                    cur_entry.acc.apply_non_king_delta_perspective(
-                        &prev_entry.acc,
-                        persp,
-                        d.moved,
-                        d.from,
-                        d.to,
-                        d.captured,
-                        w,
-                    );
-                }
-                cur_entry.computed[p_idx] = true;
-                src_idx = cur;
-            }
-        }
+        ensure_acc_computed(self.acc_stack, self.finny.as_deref_mut(), pos, ply, w);
     }
 
     #[inline]
     fn evaluate_pos(&mut self, pos: &Position, ply: usize) -> i32 {
         if let Some(w) = self.active_nnue {
+            if let Some(small) = w.small_net() {
+                ensure_acc_computed(
+                    self.small_acc_stack,
+                    self.small_finny.as_deref_mut(),
+                    pos,
+                    ply,
+                    small,
+                );
+                let small_eval = HceEvaluator::evaluate_pure_nnue_acc(
+                    pos,
+                    &self.small_acc_stack[ply].acc,
+                    small,
+                );
+                if small_eval.abs() >= self.params.dual_net_thresh {
+                    return small_eval;
+                }
+            }
             self.ensure_nnue_computed(pos, ply, w);
             HceEvaluator::evaluate_pure_nnue_acc(pos, &self.acc_stack[ply].acc, w)
         } else {
@@ -2761,6 +2836,8 @@ mod tests {
             active_nnue: Some(&w),
             acc_stack: &mut state.acc_stack,
             finny: Some(&mut *state.finny),
+            small_acc_stack: &mut state.small_acc_stack,
+            small_finny: None,
             lmr: &def_lmr,
             params: def_params,
             contempt: 0,

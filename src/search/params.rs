@@ -9,15 +9,15 @@ pub struct ParamSpec {
     pub c_scale: f64,
 }
 
-pub const NUM_SEARCH_PARAMS: usize = 20;
+pub const NUM_SEARCH_PARAMS: usize = 21;
 
 const ALL_PARAM_INDICES: [usize; NUM_SEARCH_PARAMS] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 ];
 const NODE_PRUNE_INDICES: [usize; 5] = [0, 1, 2, 3, 4];
 const PRUNING_INDICES: [usize; 5] = [7, 8, 9, 10, 11];
 const LMR_INDICES: [usize; 4] = [12, 13, 14, 15];
-const TACTICAL_INDICES: [usize; 6] = [5, 6, 16, 17, 18, 19];
+const TACTICAL_INDICES: [usize; 7] = [5, 6, 16, 17, 18, 19, 20];
 
 /// Named parameter subsets for low-variance grouped SPSA tuning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -186,6 +186,12 @@ pub const PARAM_SPECS: [ParamSpec; NUM_SEARCH_PARAMS] = [
         max: 320.0,
         c_scale: 22.0,
     },
+    ParamSpec {
+        name: "dual_net_thresh",
+        min: 120.0,
+        max: 500.0,
+        c_scale: 28.0,
+    },
 ];
 
 /// Tunable integer search & pruning constants matching Route 1 defaults.
@@ -211,31 +217,33 @@ pub struct SearchParams {
     pub se_double_margin: i32,
     pub corr_div: i32,
     pub qsearch_delta: i32,
+    pub dual_net_thresh: i32,
 }
 
 impl Default for SearchParams {
     fn default() -> Self {
         Self {
-            rfp_depth_mul: 105,
-            rfp_improving: 35,
-            rfp_tt_pv: 20,
-            razor_depth_mul: 220,
-            nmp_eval_div: 220,
-            probcut_margin: 200,
-            probcut_improving: 40,
-            fp_base: 110,
-            fp_depth_mul: 95,
-            hp_depth_mul: 4096,
-            quiet_see_mul: 35,
-            cap_see_mul: 110,
+            rfp_depth_mul: 114,
+            rfp_improving: 50,
+            rfp_tt_pv: 17,
+            razor_depth_mul: 247,
+            nmp_eval_div: 219,
+            probcut_margin: 168,
+            probcut_improving: 68,
+            fp_base: 77,
+            fp_depth_mul: 65,
+            hp_depth_mul: 3073,
+            quiet_see_mul: 36,
+            cap_see_mul: 116,
             lmr_base_x100: 96,
             lmr_div_x100: 278,
             lmr_hist_div: 10_613,
             lmr_deeper_base: 39,
             se_beta_x10: 20,
-            se_double_margin: 20,
-            corr_div: 320,
-            qsearch_delta: 180,
+            se_double_margin: 26,
+            corr_div: 249,
+            qsearch_delta: 252,
+            dual_net_thresh: 257,
         }
     }
 }
@@ -263,6 +271,7 @@ impl SearchParams {
             self.se_double_margin as f64,
             self.corr_div as f64,
             self.qsearch_delta as f64,
+            self.dual_net_thresh as f64,
         ]
     }
 
@@ -292,6 +301,7 @@ impl SearchParams {
             se_double_margin: q(17),
             corr_div: q(18),
             qsearch_delta: q(19),
+            dual_net_thresh: q(20),
         }
     }
 
@@ -324,7 +334,7 @@ impl SearchParams {
 
     pub fn format_rust_literal(&self) -> String {
         format!(
-            "SearchParams {{ rfp_depth_mul: {}, rfp_improving: {}, rfp_tt_pv: {}, razor_depth_mul: {}, nmp_eval_div: {}, probcut_margin: {}, probcut_improving: {}, fp_base: {}, fp_depth_mul: {}, hp_depth_mul: {}, quiet_see_mul: {}, cap_see_mul: {}, lmr_base_x100: {}, lmr_div_x100: {}, lmr_hist_div: {}, lmr_deeper_base: {}, se_beta_x10: {}, se_double_margin: {}, corr_div: {}, qsearch_delta: {} }}",
+            "SearchParams {{ rfp_depth_mul: {}, rfp_improving: {}, rfp_tt_pv: {}, razor_depth_mul: {}, nmp_eval_div: {}, probcut_margin: {}, probcut_improving: {}, fp_base: {}, fp_depth_mul: {}, hp_depth_mul: {}, quiet_see_mul: {}, cap_see_mul: {}, lmr_base_x100: {}, lmr_div_x100: {}, lmr_hist_div: {}, lmr_deeper_base: {}, se_beta_x10: {}, se_double_margin: {}, corr_div: {}, qsearch_delta: {}, dual_net_thresh: {} }}",
             self.rfp_depth_mul,
             self.rfp_improving,
             self.rfp_tt_pv,
@@ -345,6 +355,7 @@ impl SearchParams {
             self.se_double_margin,
             self.corr_div,
             self.qsearch_delta,
+            self.dual_net_thresh,
         )
     }
 }
