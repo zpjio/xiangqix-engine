@@ -19,6 +19,8 @@ pub mod position;
 pub mod rules_adjudication;
 pub mod search;
 pub mod tb;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tb_gen;
 pub mod tt;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tuning;

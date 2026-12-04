@@ -113,6 +113,19 @@ impl Position {
         Self::from_fen(START_FEN).expect("valid START_FEN")
     }
 
+    /// Constructs a position directly from `(Square, Piece)` placements with exact hashes and bitboards.
+    pub fn from_pieces(side: Color, placements: &[(Square, Piece)]) -> Self {
+        let mut pos = Self::empty();
+        pos.side = side;
+        if side == Color::Black {
+            pos.hash ^= side_key();
+        }
+        for &(sq, piece) in placements {
+            pos.put_piece(sq, piece);
+        }
+        pos
+    }
+
     #[inline]
     pub fn piece_at(&self, sq: Square) -> Option<Piece> {
         self.board[sq.index()]

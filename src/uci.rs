@@ -118,8 +118,8 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                     } else {
                         format!("bestmove {bm}")
                     };
-                    send_line(&worker_out, &best_line);
                     worker_pending.fetch_sub(1, Ordering::SeqCst);
+                    send_line(&worker_out, &best_line);
                 }
                 WorkerCmd::SetHash(mb) => engine.set_hash_mb(mb),
                 WorkerCmd::SetThreads(t) => engine.config.threads = t.clamp(1, 64),

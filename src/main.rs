@@ -64,6 +64,7 @@ fn print_help() {
     println!(
         "  xiangqix-engine pack-dual --big <big.xqnn> --small <small.xqnn> --out <dual_v4.xqnn>"
     );
+    println!("  xiangqix-engine tb-gen --material <KRvK|KRvKAA|...> --out <table.xqtb>");
     println!("  xiangqix-engine sprt --engine1 <path> --engine2 <path> [--evalfile1 <path>] [--evalfile2 <path>] [--openings <path.epd>] [--games N] [--movetime MS | --nodes N | --tc BASE+INC] [--threads T] [--concurrency C]");
     println!("  xiangqix-engine spsa [--evalfile <net.xqnn>] [--openings <path.epd>] [--group all|lmr|pruning|node_prune|tactical] [--iters N] [--games-per-iter N] [--movetime MS] [--concurrency C] [--seed S]");
     println!("  xiangqix-engine datagen [--games N] [--nodes N] [--concurrency C] [--seed S] [--openings <path.epd>] [--evalfile <net.xqnn>] [--out <file>]");
@@ -548,6 +549,46 @@ fn main() -> ExitCode {
                 dual.l1_size,
                 dual.small_net().map_or(0, |s| s.l1_size)
             );
+        }
+        Some("tb-gen") => {
+            let Some(mat_str) = parse_flag(&args[1..], "--material") else {
+                eprintln!("error: missing --material <KRvK|KRvKAA|...>");
+                return ExitCode::FAILURE;
+            };
+            let Some(out_path) = parse_flag(&args[1..], "--out") else {
+                eprintln!("error: missing --out <table.xqtb>");
+                return ExitCode::FAILURE;
+            };
+            let sig = match xiangqix_engine::tb_gen::MaterialSignature::parse(&mat_str) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t0 = std::time::Instant::now();
+            match xiangqix_engine::tb_gen::build_tablebase_family(&sig) {
+                Ok((bytes, counts)) => {
+                    if let Err(e) = std::fs::write(&out_path, &bytes) {
+                        eprintln!("error: failed to write '{out_path}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    println!(
+                        "tb-gen {} -> '{}' ({} bytes, win={} draw={} loss={}, time={}ms)",
+                        sig.canonical_name(),
+                        out_path,
+                        bytes.len(),
+                        counts[0],
+                        counts[1],
+                        counts[2],
+                        t0.elapsed().as_millis()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         _ => {
             uci::run_stdio();
