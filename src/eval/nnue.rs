@@ -2836,7 +2836,7 @@ unsafe fn forward_deep_avx2_n<const N: usize, const L2: usize>(
         _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
         _mm256_max_epi16, _mm256_min_epi16, _mm256_mulhi_epu16, _mm256_packus_epi16,
         _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_slli_epi16,
-        _mm256_storeu_si256, _mm_add_epi32, _mm_storeu_si128,
+        _mm256_storeu_si256, _mm256_testz_si256, _mm_add_epi32, _mm_storeu_si128,
     };
 
     let half = N / 2;
@@ -2938,9 +2938,9 @@ unsafe fn forward_deep_avx2_n<const N: usize, const L2: usize>(
         let dots_vec = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
         let mut dots = [0i32; 4];
         _mm_storeu_si128(dots.as_mut_ptr().cast::<__m128i>(), dots_vec);
-        for m in 0..4 {
+        for (m, &dot_val) in dots.iter().enumerate() {
             let idx = j + m;
-            let dot = dots[m] + l2_bias[idx];
+            let dot = dot_val + l2_bias[idx];
             let c = (dot >> 6).clamp(0, V2_PW_SCALE);
             l3_sum += (c as i64) * (l3_weights[idx] as i64);
             if idx + 1 < L2 {
