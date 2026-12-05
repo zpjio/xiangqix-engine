@@ -32,8 +32,9 @@ sha256sum xiangqix_v3_1.xqnn
 | `xiangqix_v4_0.xqnn` | 5,857,100 | `427bbcaf06492262237efe871c481216f3548222932030af1d1c6f9ffd9ecba9` | v4.0 | `.xqnn` v2 架构（L1=384 + Slot-31 passthrough），STE QAT，77M 样本，val_mse 0.003980 |
 | `xiangqix_v5_0.xqnn` | 5,978,060 | `c6926eb4d8f112f0d707b27c4ca2b1f15d64b02a9a5d2f3675e76b38ad501f46` | v5.0 / v5.1 | 挂于 `v5.1.0` Release，`.xqnn` v3 架构（L1=384, L2=16 + 8 桶增量 PSQT），STE QAT，102M 样本，quant_val_mse 0.003680 |
 | `xiangqix_v6_l384_l2_16_118m.xqnn` | 5,978,060 | `de33d99f65cb42a06185d2cc50959b264990628332106a96bb5d604b7c2789fa` | v6.0 | 挂于 `v6.0.0` Release（轻量 6MB 档），`.xqnn` v4 架构（L1=384, L2=16），STE QAT，118M 样本，quant_val_mse 0.003574 |
-| `xiangqix_v6_0.xqnn` | 7,930,060 | `c48c3a8a0c14fef5dd01a0673aa8a848bce3b7db42cd04c969b54a383b761fc6` | v6.0 | **当前最新桌面/旗舰正式版（挂于 `v6.0.0` Release）**，`.xqnn` v4 架构（L1=512, L2=16），STE QAT + SWA，118.56M 样本（215.6M 增强），quant_val_mse 0.003124 |
+| `xiangqix_v6_0.xqnn` | 7,930,060 | `c48c3a8a0c14fef5dd01a0673aa8a848bce3b7db42cd04c969b54a383b761fc6` | v6.0 | 桌面/旗舰正式版（挂于 `v6.0.0` Release），`.xqnn` v4 架构（L1=512, L2=16），STE QAT + SWA，118.56M 样本（215.6M 增强），quant_val_mse 0.003124 |
 | `xiangqix_v6_0_small.xqnn` | 2,074,060 | `95cdd76f07c04d04777da08e558321f11e9da517e5e7648b59a79617d1e82172` | v6.0 | 挂于 `v6.0.0` Release（Web/Mobile 极速伴生网），`.xqnn` v4 架构（L1=128, L2=16），STE QAT，102M 样本，quant_val_mse 0.004179 |
+| `xiangqix_v7_0.xqnn` | 7,930,060 | `668065445f8c3ec21bc7c40cfc349a5717a114a4e8840d6e3fb168a6039b94c6` | v7.0 | **当前最新旗舰版本**，`.xqnn` v4 架构（L1=512, L2=16），STE QAT + SWA，122.95M 样本（223.58M 增强，含 `48k` Pikafish 与 `40k` `v6_2` DAgger），quant_val_mse 0.002969，相对 `v6_baseline` 2,500 局大满贯与 UHO 600 局胜出（+6.6/+6.9 Elo），对 Pikafish 200 局差距缩窄至 -338.0 Elo |
 
 ## 发版纪律
 
