@@ -778,8 +778,8 @@ impl NnueWeights {
                 // Ensure both negative and positive i64 >> 6 signed passthrough paths are tested.
                 head.l2_bias[ob][l2_out - 1] = -3_700 + (ob as i32) * 311;
             }
-            for m in 0..l3_in {
-                head.l3_weights[ob][m] = next_i32(128) as i16;
+            for cell in &mut head.l3_weights[ob][..l3_in] {
+                *cell = next_i32(128) as i16;
             }
             head.l3_bias[ob] = next_i32(4_000) + (ob as i32) * 19;
         }

@@ -42,3 +42,18 @@ sha256sum xiangqix_v3_1.xqnn
 2. 发布流程：tag 对应二进制 commit → `cargo build --release` → 产物二进制 + `.xqnn` 一起挂 GitHub Release → 在本表追加行。
 3. 中间态权重（`*.pt`、实验性 `.xqnn`）保留在本地 `training/nets/`，不发布。
 4. 仓库与发布产物保持 clean-room：任何第三方引擎组件（二进制、权重、数据）**永不提交、永不分发**，仅限本地训练管线使用。
+
+## 端侧搭配（wasm / 小程序）
+
+v6 起的 `.xqnn` 都是 **v4 架构**，只有 ≥ v6.0.0 的加载器能读；v1/v2 格式的旧二进制（含早期的
+`xq_*` wasm 原型）加载 v4 权重会直接报 `unsupported .xqnn version: 4` 并回退 HCE。
+
+| 场景 | 权重 | 体积 | 依据 |
+|---|---|---|---|
+| 桌面原生 | `xiangqix_v7_0.xqnn` | 7.93 MB | 旗舰强度，多线程 + AVX2/NEON |
+| Web / 小程序默认 | `xiangqix_v6_0_small.xqnn` | 2.07 MB | L1=128，wasm 单线程 d10 ≈ 0.1 s |
+| 移动端「深度分析」档 | `xiangqix_v7_0.xqnn` | 7.93 MB | 按需下载；单线程 d10 ≈ 0.8 s、d12 ≈ 2.6 s |
+
+发布的 `xiangqix_v7_0.xqnn` **未内嵌小网**（文件长度精确等于 `L1=512` 单网布局），因此 Dual-Net
+lazy gating 在端侧用不上——分档必须用两个文件，不要指望一份权重"既强又快"。ABI 契约见
+[`wasm-abi.md`](./wasm-abi.md)。

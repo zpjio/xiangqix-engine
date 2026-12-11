@@ -1,0 +1,130 @@
+{
+  "$comment": "Normative machine-readable contract for xiangqix_engine.wasm. tests/wasm_smoke.mjs asserts the built module matches this file exactly; bump abiVersion for any breaking change.",
+  "abiVersion": 4,
+  "encoding": {
+    "stringResult": "(ptr << 32) | len — free with xiangqix_wasm_dealloc(ptr, len)",
+    "envelope": "{\"ok\":true,...} | {\"ok\":false,\"code\":<i32>,\"message\":\"...\"}",
+    "errorCodes": {
+      "-1": "empty input buffer",
+      "-2": "invalid UTF-8",
+      "-3": "invalid FEN",
+      "-4": "invalid UCI move",
+      "-6": "load failed (weights/book/pack/hash)"
+    }
+  },
+  "imports": [
+    {
+      "module": "env",
+      "name": "xiangqix_now_ms",
+      "signature": "() -> f64",
+      "since": 4,
+      "required": true,
+      "description": "Host millisecond clock (monotonic, e.g. performance.now()). Polled inside the search loop; a constant stub disables time limits."
+    }
+  ],
+  "exports": [
+    {
+      "name": "xiangqix_wasm_abi_version",
+      "signature": "() -> u32",
+      "since": 1,
+      "description": "ABI version; hosts must reject modules whose value they do not know."
+    },
+    {
+      "name": "xiangqix_wasm_alloc",
+      "signature": "(len: usize) -> *mut u8",
+      "since": 1,
+      "description": "Allocates a host-writable input buffer."
+    },
+    {
+      "name": "xiangqix_wasm_dealloc",
+      "signature": "(ptr: *mut u8, len: usize) -> ()",
+      "since": 1,
+      "description": "Frees buffers from alloc or from any *-json export."
+    },
+    {
+      "name": "xiangqix_wasm_set_clock_ms",
+      "signature": "(now_ms: u64) -> ()",
+      "since": 3,
+      "description": "Optional fallback clock seed; effective clock is max(import, seed)."
+    },
+    {
+      "name": "xiangqix_wasm_nnue_state",
+      "signature": "() -> u32",
+      "since": 4,
+      "description": "1 when NNUE weights are loaded and enabled, otherwise 0."
+    },
+    {
+      "name": "xiangqix_wasm_new_game",
+      "signature": "() -> ()",
+      "since": 4,
+      "description": "Clears the transposition table and per-game state (new game boundary)."
+    },
+    {
+      "name": "xiangqix_wasm_last_error_json",
+      "signature": "() -> u64",
+      "since": 4,
+      "description": "Packed {\"code\":i32,\"message\":string} for the most recent failure, or {\"code\":0,\"message\":\"\"}."
+    },
+    {
+      "name": "xiangqix_wasm_request_stop",
+      "signature": "() -> ()",
+      "since": 4,
+      "description": "Cooperative cancel of the in-flight search; no-op on single-threaded workers (use movetime there)."
+    },
+    {
+      "name": "xiangqix_wasm_set_hash_mb",
+      "signature": "(mb: u32) -> i32",
+      "since": 4,
+      "description": "Resizes the transposition table, clamped to 1..=512 MiB; returns 0 on success."
+    },
+    {
+      "name": "xiangqix_wasm_set_limit_strength",
+      "signature": "(enabled: i32, elo: u16) -> i32",
+      "since": 3,
+      "description": "Human-calibrated strength limiting (UCI_LimitStrength + UCI_Elo)."
+    },
+    {
+      "name": "xiangqix_wasm_load_nnue_bytes",
+      "signature": "(ptr: *const u8, len: usize) -> i32",
+      "since": 1,
+      "description": "Loads a .xqnn network; supports v1..v4 formats (v4 required for L1=128/512 Dual-Net capable nets)."
+    },
+    {
+      "name": "xiangqix_wasm_load_book_bytes",
+      "signature": "(ptr: *const u8, len: usize) -> i32",
+      "since": 2,
+      "description": "Loads a .xqbook v1 opening book from memory."
+    },
+    {
+      "name": "xiangqix_wasm_load_pack_bytes",
+      "signature": "(ptr: *const u8, len: usize, key_ptr: *const u8) -> i32",
+      "since": 2,
+      "description": "Loads an AEAD .xqpack container; key_ptr must address exactly 32 key bytes."
+    },
+    {
+      "name": "xiangqix_wasm_search_json",
+      "signature": "(fen_ptr: *const u8, fen_len: usize, depth: u32, movetime_ms: u64, nodes: u64, multipv: u32, skill: u32) -> u64",
+      "since": 4,
+      "description": "Synchronous search. Returns {ok,bestmove,ponder,depth,seldepth,scoreCp,mateIn,nodes,elapsedMs,nnue,lines[]}. depth/movetime_ms/nodes = 0 means unlimited; multipv clamps to 1..=10; skill 0..=20."
+    },
+    {
+      "name": "xiangqix_wasm_explain_json",
+      "signature": "(fen_ptr: *const u8, fen_len: usize) -> u64",
+      "since": 2,
+      "description": "Returns {ok,report:{...}} with the static explainable evaluation report."
+    },
+    {
+      "name": "xiangqix_wasm_review_move_json",
+      "signature": "(fen_ptr: *const u8, fen_len: usize, uci_ptr: *const u8, uci_len: usize, depth: u32) -> u64",
+      "since": 2,
+      "description": "Returns {ok,review:{...}} for one played move; depth 0 defaults to 6, capped at 16."
+    }
+  ],
+  "removed": [
+    {
+      "name": "xq_alloc / xq_free / xq_init / xq_load_nnue / xq_unload_nnue / xq_nnue_active / xq_clear_hash / xq_error_ptr / xq_error_len / xq_result_ptr / xq_analyze",
+      "since": 4,
+      "reason": "Never released; only an unreleased mobile-side prototype. Use the xiangqix_wasm_* surface."
+    }
+  ]
+}

@@ -48,6 +48,21 @@ cargo run --release -- tune-nnue --data dataset.epd --epochs 100 --out xiangqix.
 
 See [docs/architecture.md](docs/architecture.md).
 
+## WebAssembly (ABI v4)
+
+`cargo build --release --lib --target wasm32-unknown-unknown` produces a single-threaded, zero-dependency
+module (≈528 KB raw / ≈115 KB Brotli) used by web and WeChat mini-program shells. Two variants ship from
+the release workflow: `scalar` (universal) and `simd128` (accelerated, opt-in).
+
+- Contract: [docs/wasm-abi.md](docs/wasm-abi.md) + machine-readable [docs/wasm-abi.json](docs/wasm-abi.json).
+- SDK: [sdk/web/xiangqix_engine_worker.ts](sdk/web/xiangqix_engine_worker.ts) (asserts the ABI version at instantiation).
+- Only import: `env.xiangqix_now_ms() -> f64`. It is polled inside the search loop — **without a live clock,
+  `movetime` can never expire**. Pass `() => performance.now()`; a constant stub degrades to depth/nodes limits only.
+- ABI v4 adds `movetime`/`multipv`/`skill` to `search_json`, `nnue_state`, `last_error_json`, `request_stop`,
+  `set_hash_mb`, and a `lines[]` result. The never-released `xq_*` prototype ABI is gone.
+- Verify before publishing: `node tests/wasm_smoke.mjs` and `node scripts/package-wasm.mjs <wasm> <variant>`
+  (the latter enforces the size budget and diffs exports against `docs/wasm-abi.json`).
+
 ## NNUE Weights
 
 All shipped `.xqnn` weights are self-trained from the engine's own datagen pipeline. No external engine code is linked or vendored. `training/`, `*.nnue`, and `*.xqnn` are git-ignored.

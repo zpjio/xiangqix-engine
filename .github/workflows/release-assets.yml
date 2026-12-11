@@ -183,28 +183,58 @@ jobs:
           path: dist/xiangqix-engine-ios-arm64.tar.gz
 
   build-wasm:
-    name: Build WASM32 SIMD128
+    name: Build WASM32 (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: scalar
+            rustflags: ""
+          - variant: simd128
+            rustflags: "-C target-feature=+simd128"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Build wasm32-simd128 cdylib
+      - uses: Swatinem/rust-cache@v2
+      - name: Build wasm32 (${{ matrix.variant }})
         env:
-          RUSTFLAGS: "-C target-feature=+simd128"
+          RUSTFLAGS: "${{ matrix.rustflags }}"
         run: |
+          set -euo pipefail
           cargo build --release --lib --target wasm32-unknown-unknown
-          WASM_FILE="target/wasm32-unknown-unknown/release/xiangqix_engine.wasm"
-          test "$(wc -c < "$WASM_FILE")" -gt 10000
-          mkdir -p dist/wasm/sdk
-          cp "$WASM_FILE" dist/wasm/
-          cp sdk/web/xiangqix_engine_worker.ts dist/wasm/sdk/
-          tar -C dist/wasm -czf dist/xiangqix-engine-wasm32-simd128.tar.gz .
+      - name: Fetch pinned net and run ABI smoke test
+        run: |
+          set -euo pipefail
+          NET=/tmp/xiangqix_v6_0_small.xqnn
+          curl -fsSL -o "$NET" \
+            https://github.com/zpjio/xiangqix-engine/releases/download/v7.0.0/xiangqix_v6_0_small.xqnn
+          echo "95cdd76f07c04d04777da08e558321f11e9da517e5e7648b59a79617d1e82172  $NET" | sha256sum -c -
+          XQ_NET="$NET" node tests/wasm_smoke.mjs
+      - name: Package (size budget + abi manifest)
+        run: |
+          set -euo pipefail
+          node scripts/package-wasm.mjs \
+            target/wasm32-unknown-unknown/release/xiangqix_engine.wasm \
+            ${{ matrix.variant }} \
+            dist/wasm
+          cat dist/wasm/wasm.json
+          # 最终挂到 GitHub Release 的附件名固定为 `xiangqix_engine-<variant>.<ext>`，
+          # 移动仓 `engine:sync --from-release` 按此名下载并校验（契约见 sync 脚本 RELEASE_ASSET 命名）。
+          cp dist/wasm/xiangqix_engine.wasm "dist/xiangqix_engine-${{ matrix.variant }}.wasm"
+          cp dist/wasm/xiangqix_engine.wasm.br "dist/xiangqix_engine-${{ matrix.variant }}.wasm.br"
+          tar -C dist/wasm -czf "dist/xiangqix-engine-wasm32-${{ matrix.variant }}.tar.gz" .
+          cp dist/wasm/wasm.json "dist/wasm-${{ matrix.variant }}.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: wasm32-simd128
-          path: dist/xiangqix-engine-wasm32-simd128.tar.gz
+          name: wasm32-${{ matrix.variant }}
+          path: |
+            dist/xiangqix-engine-wasm32-${{ matrix.variant }}.tar.gz
+            dist/xiangqix_engine-${{ matrix.variant }}.wasm
+            dist/xiangqix_engine-${{ matrix.variant }}.wasm.br
+            dist/wasm-${{ matrix.variant }}.json
 
   publish:
     name: Publish GitHub Release Assets

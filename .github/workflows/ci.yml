@@ -43,6 +43,12 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+simd128 -D warnings"
         run: cargo check --lib --target wasm32-unknown-unknown
+      - name: Build scalar wasm and run ABI smoke test
+        run: |
+          cargo build --release --lib --target wasm32-unknown-unknown
+          node tests/wasm_smoke.mjs
+      - name: Verify wasm packaging contract (exports vs docs/wasm-abi.json)
+        run: node scripts/package-wasm.mjs target/wasm32-unknown-unknown/release/xiangqix_engine.wasm scalar
 
   ffi-header-and-c-smoke:
     name: FFI Header Sync & C99 Smoke

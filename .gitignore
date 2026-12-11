@@ -15,3 +15,6 @@ training/
 *.xqnn
 *.xqnn.bak
 *.epd
+
+# Release/packaging scratch output (scripts/package-wasm.mjs)
+/dist/

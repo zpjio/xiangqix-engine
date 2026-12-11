@@ -104,6 +104,29 @@ impl LocalEngineSession {
         self.engine.search(pos, limits, &self.stop_flag, on_line)
     }
 
+    /// Runs a search that can be cancelled from another thread through `stop_flag`.
+    ///
+    /// The caller owns the flag lifecycle: clear it before starting a new search. This is the
+    /// path used by the wasm ABI (`xiangqix_wasm_request_stop`), where a host thread can abort an
+    /// in-flight search; on a single-threaded worker it degenerates to an ordinary search.
+    pub fn search_with_stop<F>(
+        &mut self,
+        pos: &Position,
+        limits: &SearchLimits,
+        stop_flag: Arc<AtomicBool>,
+        on_line: F,
+    ) -> SearchOutcome
+    where
+        F: FnMut(&SearchLine),
+    {
+        self.engine.search(pos, limits, &stop_flag, on_line)
+    }
+
+    /// True when NNUE weights are loaded *and* enabled in the current configuration.
+    pub fn nnue_active(&self) -> bool {
+        self.engine.active_nnue().is_some()
+    }
+
     pub fn evaluate(&self, pos: &Position) -> i32 {
         self.engine.evaluate_position(pos)
     }

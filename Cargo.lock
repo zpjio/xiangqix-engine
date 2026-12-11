@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "xiangqix-engine"
-version = "7.0.0"
+version = "7.1.0"
