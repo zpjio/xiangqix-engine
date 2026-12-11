@@ -259,6 +259,16 @@ jobs:
       - name: Upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The job has no checkout, so `gh` cannot infer the repo from a git remote.
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
+          # `gh release upload` refuses to create a release, so make sure one exists first.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "xiangqix-engine $TAG" \
+              --notes "Automated release assets for $TAG." \
+              --verify-tag
+          fi
           gh release upload "$TAG" artifacts/* --clobber
