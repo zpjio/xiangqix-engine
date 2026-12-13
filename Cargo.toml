@@ -1,6 +1,6 @@
 [package]
 name = "xiangqix-engine"
-version = "7.1.0"
+version = "7.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Clean-room high-performance Xiangqi (Chinese Chess) UCI engine for XiangqiX"
@@ -16,6 +16,11 @@ crate-type = ["lib", "staticlib", "cdylib"]
 [[bin]]
 name = "xiangqix-engine"
 path = "src/main.rs"
+
+[features]
+default = []
+# Pure i32 out-buffer ABI (v5) without i64/BigInt or std::fmt in exports (for WeChat WXWebAssembly).
+weapp-i32 = []
 
 [profile.dev]
 debug = false

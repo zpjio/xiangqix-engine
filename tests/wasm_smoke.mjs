@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { auditWeappMvp } from '../scripts/audit-mvp.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -41,9 +42,14 @@ function findNet(...candidates) {
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const module = new WebAssembly.Module(wasmBytes);
-const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
+const clock = () => performance.now();
+const instance = await WebAssembly.instantiate(module, { env: { xiangqix_now_ms: clock } });
+const x = instance.exports;
+const abi = x.xiangqix_wasm_abi_version();
+const specFile = abi === 5 ? 'docs/wasm-abi-weapp.json' : 'docs/wasm-abi.json';
+const spec = JSON.parse(fs.readFileSync(path.join(repoRoot, specFile), 'utf8'));
 
-console.log(`wasm: ${wasmPath} (${wasmBytes.length} B)`);
+console.log(`wasm: ${wasmPath} (${wasmBytes.length} B, ABI v${abi})`);
 
 // ---- 1. Module contract: imports + exports must match docs/wasm-abi.json --------------
 const imports = WebAssembly.Module.imports(module).map((i) => `${i.module}.${i.name}`);
@@ -70,16 +76,32 @@ function extraOrMissing(actual, expected) {
 }
 
 // ---- 2. Instantiate with the mandatory clock import --------------------------------
-const clock = () => performance.now();
-const instance = await WebAssembly.instantiate(module, { env: { xiangqix_now_ms: clock } });
-const x = instance.exports;
-const abi = x.xiangqix_wasm_abi_version();
 check(abi === spec.abiVersion, 'abi_version matches spec', `abi=${abi} spec=${spec.abiVersion}`);
 check(typeof x.xiangqix_wasm_nnue_state() === 'number', 'nnue_state returns a number');
+if (abi === 5) {
+  const mvpAudit = auditWeappMvp(wasmBytes);
+  check(mvpAudit.ok, 'ABI v5 satisfies strict WebAssembly 1.0 MVP + zero-i64 boundary', JSON.stringify(mvpAudit));
+}
 
 // ---- helpers ----------------------------------------------------------------------
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+let outCap = 65536;
+let outPtr = abi === 5 ? x.xiangqix_wasm_alloc(outCap) : 0;
+
+function callInto(fn) {
+  let n = fn(outPtr, outCap);
+  if (n < 0) {
+    const needed = -n;
+    x.xiangqix_wasm_dealloc(outPtr, outCap);
+    outCap = Math.max(needed + 4096, outCap * 2);
+    outPtr = x.xiangqix_wasm_alloc(outCap);
+    n = fn(outPtr, outCap);
+  }
+  if (n < 0) throw new Error(`callInto buffer error: ${n}`);
+  return JSON.parse(decoder.decode(new Uint8Array(x.memory.buffer, outPtr, n)));
+}
 
 function unpack(packed) {
   const ptr = Number(packed >> 32n);
@@ -102,10 +124,12 @@ function withUtf8(text, fn) {
   }
 }
 
-function search(fen, { depth = 0, movetime = 0, nodes = 0n, multipv = 1, skill = 20 } = {}) {
+function search(fen, { depth = 0, movetime = 0, nodes = 0, multipv = 1, skill = 20 } = {}) {
   const started = performance.now();
   const result = withUtf8(fen, (ptr, len) =>
-    unpack(x.xiangqix_wasm_search_json(ptr, len, depth, BigInt(movetime), BigInt(nodes), multipv, skill))
+    abi === 5
+      ? callInto((op, oc) => x.xiangqix_wasm_search_into(ptr, len, depth, movetime, Number(nodes), multipv, skill, op, oc))
+      : unpack(x.xiangqix_wasm_search_json(ptr, len, depth, BigInt(movetime), BigInt(nodes), multipv, skill))
   );
   return { result, wallMs: performance.now() - started };
 }
@@ -145,7 +169,10 @@ check((timed.result.elapsedMs ?? 0) > 0, 'engine reports elapsedMs > 0', String(
 // ---- 5. Error envelope ------------------------------------------------------------
 const bad = x.xiangqix_wasm_load_nnue_bytes(x.xiangqix_wasm_alloc(64), 64);
 check(bad < 0, 'garbage weights are rejected', `rc=${bad}`);
-const lastError = unpack(x.xiangqix_wasm_last_error_json());
+const lastError =
+  abi === 5
+    ? callInto((op, oc) => x.xiangqix_wasm_last_error_into(op, oc))
+    : unpack(x.xiangqix_wasm_last_error_json());
 check(typeof lastError.message === 'string' && lastError.message.length > 0, 'last_error_json carries a message');
 const badSearch = search('not-a-fen', { depth: 2 });
 check(badSearch.result.ok === false && typeof badSearch.result.code === 'number', 'invalid FEN returns structured error');
@@ -168,15 +195,21 @@ if (!netFile) {
   check(nnueSearch.result.ok === true && nnueSearch.result.nnue === true, 'NNUE search reports nnue=true');
   check(Boolean(nnueSearch.result.bestmove), 'NNUE search returns a bestmove');
 
-  const explained = withUtf8(START_FEN, (ptr, len) => unpack(x.xiangqix_wasm_explain_json(ptr, len)));
-  check(explained.ok === true, 'explain_json returns ok');
+  const explained = withUtf8(START_FEN, (ptr, len) =>
+    abi === 5
+      ? callInto((op, oc) => x.xiangqix_wasm_explain_into(ptr, len, op, oc))
+      : unpack(x.xiangqix_wasm_explain_json(ptr, len))
+  );
+  check(explained.ok === true, 'explain returns ok');
 
   const reviewed = withUtf8(START_FEN, (fenPtr, fenLen) =>
     withUtf8(nnueSearch.result.bestmove, (uciPtr, uciLen) =>
-      unpack(x.xiangqix_wasm_review_move_json(fenPtr, fenLen, uciPtr, uciLen, 6))
+      abi === 5
+        ? callInto((op, oc) => x.xiangqix_wasm_review_move_into(fenPtr, fenLen, uciPtr, uciLen, 6, op, oc))
+        : unpack(x.xiangqix_wasm_review_move_json(fenPtr, fenLen, uciPtr, uciLen, 6))
     )
   );
-  check(reviewed.ok === true, 'review_move_json returns ok', JSON.stringify(reviewed).slice(0, 120));
+  check(reviewed.ok === true, 'review_move returns ok', JSON.stringify(reviewed).slice(0, 120));
 
   const deep = process.env.XQ_NET_DEEP;
   if (deep && fs.existsSync(deep)) {

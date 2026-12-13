@@ -113,3 +113,11 @@ node tests/wasm_smoke.mjs
 冒烟测试覆盖：模块 import/export 与本文档一致、`abi_version` 正确、`xq_*` 已移除、HCE 搜索、
 `multipv=3` 三线、`movetime` 真实限时（静态时钟会挂死用例）、权重加载与 `nnue_state`、
 错误信封、`explain` / `review`。
+
+## ABI v5（`weapp-mvp-i32` 受限宿主变体）
+
+面向微信小程序 `WXWebAssembly` 等对 Post-MVP 指令集与 JS↔Wasm `i64`/`BigInt` 存在兼容问题的宿主环境，提供 `--features weapp-i32` 编译变体（规范文件：[`wasm-abi-weapp.json`](./wasm-abi-weapp.json)）：
+
+- **纯 WebAssembly 1.0 MVP 字节码**：以 `-Z build-std=std,panic_abort` + `-C target-cpu=mvp` 构建并由 `scripts/package-wasm.mjs` 扫描校验，确保 `0xfc`（`bulk-memory` / `nontrapping-fptoint`）、`0xc0..0xc4`（`sign-ext`）、`0xfd`（`simd128`）出现次数严格为 `0`。
+- **零 `i64` / 零 `BigInt` 边界**：`xiangqix_wasm_abi_version()` 返回 `5`，`set_clock_ms` 改接 `f64`，4 个 `*_json() -> u64` 替换为调用方复用缓冲区契约 `*_into(..., out_ptr, out_cap) -> i32`（返回写入字节数，或 `-needed` 表示需扩容）。
+- **无 `std::fmt` 导出路径**：手写字节序列化输出完全一致的 JSON 信封，共享同一套 `LocalEngineSession` 与 `.xqnn` v1..v4 权重加载器（`v6_0_small` / `v7_0` 及后续权重无缝兼容）。

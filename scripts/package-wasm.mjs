@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { auditWeappMvp } from './audit-mvp.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -24,7 +25,7 @@ if (!wasmArg) {
   console.error('usage: node scripts/package-wasm.mjs <wasm-path> <scalar|simd128> [out-dir]');
   process.exit(2);
 }
-if (!['scalar', 'simd128'].includes(variant)) {
+if (!['scalar', 'simd128', 'weapp-mvp-i32'].includes(variant)) {
   console.error(`unknown variant: ${variant}`);
   process.exit(2);
 }
@@ -55,7 +56,8 @@ if (br.length > MAX_BROTLI_BYTES) {
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
 // Structural check against the published ABI contract.
-const spec = JSON.parse(fs.readFileSync(path.join(repoRoot, 'docs/wasm-abi.json'), 'utf8'));
+const specFile = variant === 'weapp-mvp-i32' ? 'docs/wasm-abi-weapp.json' : 'docs/wasm-abi.json';
+const spec = JSON.parse(fs.readFileSync(path.join(repoRoot, specFile), 'utf8'));
 const module = new WebAssembly.Module(wasm);
 const imports = WebAssembly.Module.imports(module);
 const exportsList = WebAssembly.Module.exports(module).map((e) => e.name);
@@ -71,6 +73,15 @@ const actualExports = exportsList.filter((n) => n !== 'memory').sort();
 if (JSON.stringify(expectedExports) !== JSON.stringify(actualExports)) {
   console.error(`[package-wasm] export mismatch: expected ${expectedExports} got ${actualExports}`);
   process.exit(1);
+}
+
+if (variant === 'weapp-mvp-i32') {
+  const audit = auditWeappMvp(wasm);
+  if (!audit.ok) {
+    console.error('[package-wasm] weapp-mvp-i32 MVP audit failed:', JSON.stringify(audit));
+    process.exit(1);
+  }
+  console.log('[package-wasm] MVP audit ok: 0xfc=0, sign-ext=0, simd=0, i64_boundary=0');
 }
 
 const nets = {

@@ -232,7 +232,6 @@ impl WorkerPool {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = needed_helpers;
-            return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

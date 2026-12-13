@@ -1,0 +1,124 @@
+{
+  "$comment": "Normative machine-readable contract for xiangqix_engine-weapp-mvp-i32.wasm (ABI v5). Pure WebAssembly 1.0 MVP + zero i64/BigInt boundaries for WeChat WXWebAssembly.",
+  "abiVersion": 5,
+  "variant": "weapp-mvp-i32",
+  "encoding": {
+    "outBuffer": "Caller allocates reusable out_ptr/out_cap via xiangqix_wasm_alloc; *_into exports return written byte length (>= 0) or -needed_bytes (< 0) if out_cap is too small.",
+    "envelope": "{\"ok\":true,...} | {\"ok\":false,\"code\":<i32>,\"message\":\"...\"}",
+    "errorCodes": {
+      "-1": "empty input buffer",
+      "-2": "invalid UTF-8",
+      "-3": "invalid FEN",
+      "-4": "invalid UCI move",
+      "-6": "load failed (weights/book/pack/hash)"
+    }
+  },
+  "imports": [
+    {
+      "module": "env",
+      "name": "xiangqix_now_ms",
+      "signature": "() -> f64",
+      "since": 4,
+      "required": true,
+      "description": "Host millisecond clock (monotonic, e.g. performance.now()). Polled inside the search loop; a constant stub disables time limits."
+    }
+  ],
+  "exports": [
+    {
+      "name": "xiangqix_wasm_abi_version",
+      "signature": "() -> u32",
+      "since": 1,
+      "description": "ABI version (5 for weapp-mvp-i32); hosts must reject modules whose value they do not know."
+    },
+    {
+      "name": "xiangqix_wasm_alloc",
+      "signature": "(len: usize) -> *mut u8",
+      "since": 1,
+      "description": "Allocates a host-writable input or reusable output buffer."
+    },
+    {
+      "name": "xiangqix_wasm_dealloc",
+      "signature": "(ptr: *mut u8, len: usize) -> ()",
+      "since": 1,
+      "description": "Frees buffers allocated by xiangqix_wasm_alloc."
+    },
+    {
+      "name": "xiangqix_wasm_set_clock_ms",
+      "signature": "(now_ms: f64) -> ()",
+      "since": 5,
+      "description": "Optional fallback clock seed (f64 milliseconds, avoiding i64 at JS boundary)."
+    },
+    {
+      "name": "xiangqix_wasm_nnue_state",
+      "signature": "() -> u32",
+      "since": 4,
+      "description": "1 when NNUE weights are loaded and enabled, otherwise 0."
+    },
+    {
+      "name": "xiangqix_wasm_new_game",
+      "signature": "() -> ()",
+      "since": 4,
+      "description": "Clears the transposition table and per-game state (new game boundary)."
+    },
+    {
+      "name": "xiangqix_wasm_last_error_into",
+      "signature": "(out_ptr: *mut u8, out_cap: usize) -> i32",
+      "since": 5,
+      "description": "Writes {\"code\":i32,\"message\":string} into caller buffer; returns byte length or -needed."
+    },
+    {
+      "name": "xiangqix_wasm_request_stop",
+      "signature": "() -> ()",
+      "since": 4,
+      "description": "Cooperative cancel of the in-flight search; no-op on single-threaded workers (use movetime there)."
+    },
+    {
+      "name": "xiangqix_wasm_set_hash_mb",
+      "signature": "(mb: u32) -> i32",
+      "since": 4,
+      "description": "Resizes the transposition table, clamped to 1..=512 MiB; returns 0 on success."
+    },
+    {
+      "name": "xiangqix_wasm_set_limit_strength",
+      "signature": "(enabled: i32, elo: u16) -> i32",
+      "since": 3,
+      "description": "Human-calibrated strength limiting (UCI_LimitStrength + UCI_Elo)."
+    },
+    {
+      "name": "xiangqix_wasm_load_nnue_bytes",
+      "signature": "(ptr: *const u8, len: usize) -> i32",
+      "since": 1,
+      "description": "Loads a .xqnn network; supports v1..v4 formats (v4 required for L1=128/512 Dual-Net capable nets)."
+    },
+    {
+      "name": "xiangqix_wasm_load_book_bytes",
+      "signature": "(ptr: *const u8, len: usize) -> i32",
+      "since": 2,
+      "description": "Loads a .xqbook v1 opening book from memory."
+    },
+    {
+      "name": "xiangqix_wasm_load_pack_bytes",
+      "signature": "(ptr: *const u8, len: usize, key_ptr: *const u8) -> i32",
+      "since": 2,
+      "description": "Loads an AEAD .xqpack container; key_ptr must address exactly 32 key bytes."
+    },
+    {
+      "name": "xiangqix_wasm_search_into",
+      "signature": "(fen_ptr: *const u8, fen_len: usize, depth: u32, movetime_ms: u32, nodes: u32, multipv: u32, skill: u32, out_ptr: *mut u8, out_cap: usize) -> i32",
+      "since": 5,
+      "description": "Synchronous search writing JSON envelope into caller buffer; returns byte length or -needed."
+    },
+    {
+      "name": "xiangqix_wasm_explain_into",
+      "signature": "(fen_ptr: *const u8, fen_len: usize, out_ptr: *mut u8, out_cap: usize) -> i32",
+      "since": 5,
+      "description": "Writes {ok,report:{...}} into caller buffer; returns byte length or -needed."
+    },
+    {
+      "name": "xiangqix_wasm_review_move_into",
+      "signature": "(fen_ptr: *const u8, fen_len: usize, uci_ptr: *const u8, uci_len: usize, depth: u32, out_ptr: *mut u8, out_cap: usize) -> i32",
+      "since": 5,
+      "description": "Writes {ok,review:{...}} into caller buffer; returns byte length or -needed."
+    }
+  ]
+}

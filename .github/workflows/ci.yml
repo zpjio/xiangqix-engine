@@ -43,6 +43,10 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+simd128 -D warnings"
         run: cargo check --lib --target wasm32-unknown-unknown
+      - name: Check wasm32-unknown-unknown (weapp-i32)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --lib --target wasm32-unknown-unknown --features weapp-i32
       - name: Build scalar wasm and run ABI smoke test
         run: |
           cargo build --release --lib --target wasm32-unknown-unknown

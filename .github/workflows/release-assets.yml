@@ -191,20 +191,32 @@ jobs:
         include:
           - variant: scalar
             rustflags: ""
+            cargo_args: ""
+            env_bootstrap: ""
           - variant: simd128
             rustflags: "-C target-feature=+simd128"
+            cargo_args: ""
+            env_bootstrap: ""
+          - variant: weapp-mvp-i32
+            rustflags: "-C target-cpu=mvp -C target-feature=-bulk-memory,-sign-ext,-nontrapping-fptoint,-multivalue,-reference-types"
+            cargo_args: "--features weapp-i32 -Z build-std=std,panic_abort"
+            env_bootstrap: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Build wasm32 (${{ matrix.variant }})
         env:
           RUSTFLAGS: "${{ matrix.rustflags }}"
         run: |
           set -euo pipefail
-          cargo build --release --lib --target wasm32-unknown-unknown
+          if [ -n "${{ matrix.env_bootstrap }}" ]; then
+            export RUSTC_BOOTSTRAP="${{ matrix.env_bootstrap }}"
+          fi
+          cargo build --release --lib --target wasm32-unknown-unknown ${{ matrix.cargo_args }}
       - name: Fetch pinned net and run ABI smoke test
         run: |
           set -euo pipefail
