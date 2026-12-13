@@ -159,8 +159,9 @@ check(hce.result.nnue === false, 'HCE search reports nnue=false');
 // ---- 4. Time control: the live clock must actually stop the search ----------------
 const timed = search(MID_FEN, { depth: 0, movetime: 120 });
 check(timed.result.ok === true, 'movetime search returns ok');
+// movetime=120 minus default move_overhead gives hard=90ms; u64 clock truncation can exit at ~89.x ms.
 check(
-  timed.wallMs >= 90 && timed.wallMs <= 900,
+  timed.wallMs >= 70 && timed.wallMs <= 900,
   'movetime=120 bounds wall clock',
   `wall=${timed.wallMs.toFixed(0)}ms (a static clock would never stop)`
 );
