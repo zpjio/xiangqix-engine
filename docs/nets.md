@@ -1,11 +1,11 @@
-# 正式发布权重清单（`.xqnn`）
+# 正式发布资产清单（`.xqnn` 权重 / `.xqbook` 开局库 / `.xqtb` 残局库）
 
-权重文件**不进 git 仓库**（避免二进制历史膨胀），统一挂 [GitHub Releases](https://github.com/zpjio/xiangqix-engine/releases) 附件分发。本清单是权重与版本的唯一对应表，发布新版本时在此追加一行并附 SHA256。
+权重与引擎数据资产**不进 git 仓库**（避免二进制历史膨胀），统一挂 [GitHub Releases](https://github.com/zpjio/xiangqix-engine/releases) 附件分发。本清单是权重/资产与版本的唯一对应表，发布新版本时在此追加一行并附 SHA256。
 
 ## 授权说明
 
 - **源代码**：`MIT OR Apache-2.0` 双协议。
-- **权重文件**（`.xqnn` 及其 `.xqpack` 打包形态）：按 **CC BY-NC 4.0** 独立授权——非商业用途（研究、测试、引擎开发、UCI 分析）自由使用并署名；**商业使用需向象棋X产品线购买商业授权**（以 `.xqpack` 容器交付，含按 license 的 `key_id` 管理）。详见 README「Weights Licensing」一节。
+- **权重与数据资产文件**（`.xqnn` 及其 `.xqpack` 打包形态、`.xqbook` 开局库、`.xqtb` 残局库）：按 **CC BY-NC 4.0** 独立授权——非商业用途（研究、测试、引擎开发、UCI 分析）自由使用并署名；**商业使用需向象棋X产品线购买商业授权**（以 `.xqpack` 容器交付，含按 license 的 `key_id` 管理）。详见 README「Weights Licensing」一节。
 
 ## 使用方式
 
@@ -35,6 +35,23 @@ sha256sum xiangqix_v3_1.xqnn
 | `xiangqix_v6_0.xqnn` | 7,930,060 | `c48c3a8a0c14fef5dd01a0673aa8a848bce3b7db42cd04c969b54a383b761fc6` | v6.0 | 桌面/旗舰正式版（挂于 `v6.0.0` Release），`.xqnn` v4 架构（L1=512, L2=16），STE QAT + SWA，118.56M 样本（215.6M 增强），quant_val_mse 0.003124 |
 | `xiangqix_v6_0_small.xqnn` | 2,074,060 | `95cdd76f07c04d04777da08e558321f11e9da517e5e7648b59a79617d1e82172` | v6.0 | 挂于 `v6.0.0` Release（Web/Mobile 极速伴生网），`.xqnn` v4 架构（L1=128, L2=16），STE QAT，102M 样本，quant_val_mse 0.004179 |
 | `xiangqix_v7_0.xqnn` | 7,930,060 | `668065445f8c3ec21bc7c40cfc349a5717a114a4e8840d6e3fb168a6039b94c6` | v7.0 | **当前最新旗舰版本**，`.xqnn` v4 架构（L1=512, L2=16），STE QAT + SWA，122.95M 样本（223.58M 增强，含 `48k` Pikafish 与 `40k` `v6_2` DAgger），quant_val_mse 0.002969，相对 `v6_baseline` 2,500 局大满贯与 UHO 600 局胜出（+6.6/+6.9 Elo），对 Pikafish 200 局差距缩窄至 -338.0 Elo |
+
+## 开局库与残局库资产
+
+由纯 Rust 确定性 `tb-gen` 与内置开局谱管线自产（clean-room，不含任何第三方引擎数据），与权重同受 [LICENSE-WEIGHTS](../LICENSE-WEIGHTS)（CC BY-NC 4.0）约束。残局库为 29 个残局族并集（`training/tb` 与 `training/tables` 已去重合并，11 个重叠分片 SHA256 逐字节一致），解压后整目录挂 `TablebasePath` 即用；开局库挂 `BookFile` + `OwnBook true` 即用（UCI）。
+
+| 资产文件 | 大小 (bytes) | SHA256 | 配套二进制 | 说明 |
+|---|---|---|---|---|
+| `xiangqix_book_v7.xqbook` | 196,544 | `a41e2b15880c99ecba9b44cab15356811243e0a519235156a51bcbb4a36810ce` | v7.0 | Zobrist-keyed 开局库（源自 `master_v7.xqbook`），挂于 `v7.0.0` Release |
+| `xiangqix_tb_v7.tar.zst` | 44,967,352 | `5e8f56a44189a783e44e346f18adedf927d3eeff020f29a293cc85a6ae1eff06` | v7.0 | 29 族 `.xqtb` v1 残局库并集（KRvK/KCvK/KNvK/KPvK 及 A/B/E 双守子变体、KRvKC/N/E/EE/AE、KCAvK(、AA)、KPPvK、KPAvK 等），挂于 `v7.0.0` Release |
+
+```bash
+# 残局库：解压后整目录挂 TablebasePath；开局库：挂 BookFile 并开启 OwnBook（UCI 会话）
+tar --zstd -xf xiangqix_tb_v7.tar.zst
+> setoption name TablebasePath value xiangqix_tb_v7
+> setoption name BookFile value xiangqix_book_v7.xqbook
+> setoption name OwnBook value true
+```
 
 ## 发版纪律
 
