@@ -42,8 +42,8 @@ sha256sum xiangqix_v3_1.xqnn
 
 | 资产文件 | 大小 (bytes) | SHA256 | 配套二进制 | 说明 |
 |---|---|---|---|---|
-| `xiangqix_book_v7.xqbook` | 196,544 | `a41e2b15880c99ecba9b44cab15356811243e0a519235156a51bcbb4a36810ce` | v7.0 | Zobrist-keyed 开局库（源自 `master_v7.xqbook`），挂于 `v7.0.0` Release |
-| `xiangqix_tb_v7.tar.zst` | 44,967,352 | `5e8f56a44189a783e44e346f18adedf927d3eeff020f29a293cc85a6ae1eff06` | v7.0 | 29 族 `.xqtb` v1 残局库并集（KRvK/KCvK/KNvK/KPvK 及 A/B/E 双守子变体、KRvKC/N/E/EE/AE、KCAvK(、AA)、KPPvK、KPAvK 等），挂于 `v7.0.0` Release |
+| `xiangqix_book_v7.xqbook` | 196,544 | `a41e2b15880c99ecba9b44cab15356811243e0a519235156a51bcbb4a36810ce` | v7.0 | Zobrist-keyed 开局库（源自 `master_v7.xqbook`），挂于 `v7.0.0` / `v7.2.0` Release（v7.1/v7.2 未改 tb/book 格式，资产复用） |
+| `xiangqix_tb_v7.tar.zst` | 44,967,352 | `5e8f56a44189a783e44e346f18adedf927d3eeff020f29a293cc85a6ae1eff06` | v7.0 | 29 族 `.xqtb` v1 残局库并集（KRvK/KCvK/KNvK/KPvK 及 A/B/E 双守子变体、KRvKC/N/E/EE/AE、KCAvK(、AA)、KPPvK、KPAvK 等），挂于 `v7.0.0` / `v7.2.0` Release（v7.1/v7.2 未改 tb/book 格式，资产复用） |
 
 ```bash
 # 残局库：解压后整目录挂 TablebasePath；开局库：挂 BookFile 并开启 OwnBook（UCI 会话）
