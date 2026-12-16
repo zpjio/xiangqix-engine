@@ -48,7 +48,9 @@ pub use host::{EngineOptionUpdate, LocalEngineSession};
 pub use notation::{move_to_chinese, parse_chinese_move};
 pub use openings::{identify_opening, identify_opening_from_moves};
 pub use pack::{
-    inspect_pack_header, pack_asset, parse_key_hex, unpack_asset, PackAssetKind, PackHeader,
+    derive_dev_key, derive_pack_nonce, derive_tier1_key, inspect_pack_header, pack_asset,
+    parse_key_hex, parse_nonce_hex, unpack_asset, PackAssetKind, PackHeader, KEY_ID_DEV,
+    KEY_ID_TIER1_MAX, KEY_ID_TIER1_MIN, KEY_ID_TIER2_MAX, KEY_ID_TIER2_MIN,
 };
 pub use position::{Position, START_FEN};
 pub use search::{

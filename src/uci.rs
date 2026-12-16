@@ -13,6 +13,9 @@ use crate::types::{Color, Move};
 
 pub use crate::{ENGINE_AUTHOR, ENGINE_DISPLAY_NAME, ENGINE_NAME, ENGINE_VERSION};
 
+/// Resolves a 32-byte `.xqpack` decryption key from its `key_id` strictly in memory.
+pub type PackKeyResolver = Arc<dyn Fn(u32) -> Result<[u8; 32], String> + Send + Sync>;
+
 enum WorkerCmd {
     Search {
         pos: Box<Position>,
@@ -29,10 +32,13 @@ enum WorkerCmd {
     SetMoveOverhead(u64),
     SetUseNnue(bool),
     SetEvalFile(String),
+    SetEvalPack(String),
     SetOwnBook(bool),
     SetBookFile(String),
+    SetBookPack(String),
     SetBookVariety(u8),
     SetTablebasePath(String),
+    SetTablebasePack(String),
     SetContempt(i32),
     SetShowWdl(bool),
     ClearHash,
@@ -56,10 +62,41 @@ fn send_line<W: Write>(writer: &Arc<Mutex<W>>, line: &str) {
 pub fn run_stdio() {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_with_io(stdin.lock(), stdout);
+    run_with_io_and_key_resolver(stdin.lock(), stdout, None);
 }
 
-pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer: W) {
+/// Starts the UCI loop with an in-memory `.xqpack` key resolver (`EvalPack` / `BookPack` / `TablebasePack`).
+pub fn run_stdio_with_key_resolver(resolver: PackKeyResolver) {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_with_io_and_key_resolver(stdin.lock(), stdout, Some(resolver));
+}
+
+pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(reader: R, writer: W) {
+    run_with_io_and_key_resolver(reader, writer, None);
+}
+
+fn load_pack_for_uci(
+    engine: &mut SearchEngine,
+    path: &str,
+    expected_kind: crate::pack::PackAssetKind,
+    resolver: Option<&PackKeyResolver>,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<empty>") {
+        return Ok(());
+    }
+    let resolver = resolver
+        .ok_or_else(|| "xqpack decryption is not configured in this engine binary".to_string())?;
+    engine.load_xqpack_file(trimmed, Some(expected_kind), |key_id| resolver(key_id))?;
+    Ok(())
+}
+
+pub fn run_with_io_and_key_resolver<R: BufRead, W: Write + Send + 'static>(
+    mut reader: R,
+    writer: W,
+    pack_key_resolver: Option<PackKeyResolver>,
+) {
     let out = Arc::new(Mutex::new(writer));
     let (tx, rx) = mpsc::channel::<WorkerCmd>();
     let pending_searches = Arc::new(AtomicUsize::new(0));
@@ -141,6 +178,16 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                         send_line(&worker_out, &format!("info string {err}"));
                     }
                 }
+                WorkerCmd::SetEvalPack(path) => {
+                    if let Err(err) = load_pack_for_uci(
+                        &mut engine,
+                        &path,
+                        crate::pack::PackAssetKind::Nnue,
+                        pack_key_resolver.as_ref(),
+                    ) {
+                        send_line(&worker_out, &format!("info string {err}"));
+                    }
+                }
                 WorkerCmd::SetOwnBook(flag) => {
                     engine.config.own_book = flag;
                 }
@@ -149,11 +196,31 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                         send_line(&worker_out, &format!("info string {err}"));
                     }
                 }
+                WorkerCmd::SetBookPack(path) => {
+                    if let Err(err) = load_pack_for_uci(
+                        &mut engine,
+                        &path,
+                        crate::pack::PackAssetKind::Book,
+                        pack_key_resolver.as_ref(),
+                    ) {
+                        send_line(&worker_out, &format!("info string {err}"));
+                    }
+                }
                 WorkerCmd::SetBookVariety(v) => {
                     engine.config.book_variety = v.min(100);
                 }
                 WorkerCmd::SetTablebasePath(path) => {
                     if let Err(err) = engine.load_tablebase_path(&path) {
+                        send_line(&worker_out, &format!("info string {err}"));
+                    }
+                }
+                WorkerCmd::SetTablebasePack(path) => {
+                    if let Err(err) = load_pack_for_uci(
+                        &mut engine,
+                        &path,
+                        crate::pack::PackAssetKind::Tablebase,
+                        pack_key_resolver.as_ref(),
+                    ) {
                         send_line(&worker_out, &format!("info string {err}"));
                     }
                 }
@@ -251,8 +318,10 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 send_line(&out, "option name Ponder type check default false");
                 send_line(&out, "option name Use NNUE type check default true");
                 send_line(&out, "option name EvalFile type string default <internal>");
+                send_line(&out, "option name EvalPack type string default <empty>");
                 send_line(&out, "option name OwnBook type check default false");
                 send_line(&out, "option name BookFile type string default <internal>");
+                send_line(&out, "option name BookPack type string default <empty>");
                 send_line(
                     &out,
                     "option name BookVariety type spin default 50 min 0 max 100",
@@ -260,6 +329,10 @@ pub fn run_with_io<R: BufRead, W: Write + Send + 'static>(mut reader: R, writer:
                 send_line(
                     &out,
                     "option name TablebasePath type string default <empty>",
+                );
+                send_line(
+                    &out,
+                    "option name TablebasePack type string default <empty>",
                 );
                 send_line(
                     &out,
@@ -549,6 +622,9 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
         "evalfile" => {
             let _ = tx.send(WorkerCmd::SetEvalFile(value));
         }
+        "evalpack" => {
+            let _ = tx.send(WorkerCmd::SetEvalPack(value));
+        }
         "ownbook" | "usebook" => {
             if let Ok(flag) = value.to_ascii_lowercase().parse::<bool>() {
                 let _ = tx.send(WorkerCmd::SetOwnBook(flag));
@@ -557,6 +633,9 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
         "bookfile" | "bookfiles" => {
             let _ = tx.send(WorkerCmd::SetBookFile(value));
         }
+        "bookpack" => {
+            let _ = tx.send(WorkerCmd::SetBookPack(value));
+        }
         "bookvariety" | "book variety" => {
             if let Ok(v) = value.parse::<u8>() {
                 let _ = tx.send(WorkerCmd::SetBookVariety(v));
@@ -564,6 +643,9 @@ fn handle_setoption(line: &str, tx: &mpsc::Sender<WorkerCmd>) {
         }
         "tablebasepath" | "syzygypath" => {
             let _ = tx.send(WorkerCmd::SetTablebasePath(value));
+        }
+        "tablebasepack" => {
+            let _ = tx.send(WorkerCmd::SetTablebasePack(value));
         }
         "contempt" => {
             if let Ok(c) = value.parse::<i32>() {
@@ -778,5 +860,97 @@ mod tests {
             }
             _ => panic!("expected SetEvalFile"),
         }
+    }
+
+    #[test]
+    fn uci_key_resolver_loads_book_and_tablebase_packs_in_memory() {
+        let seed = [0x5Au8; 32];
+        let key_id = 1u32;
+        let key = crate::pack::derive_tier1_key(&seed, key_id);
+
+        let dir = std::env::temp_dir().join(format!(
+            "uci_pack_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let book_raw = crate::book::OpeningBook::init_builtin().to_binary_bytes();
+        let book_pack = crate::pack::pack_asset(
+            crate::pack::PackAssetKind::Book,
+            key_id,
+            &key,
+            &[1u8; 12],
+            &book_raw,
+        );
+        let book_path = dir.join("book.xqpack");
+        std::fs::write(&book_path, &book_pack).unwrap();
+
+        let pos = Position::from_fen("3ak4/9/9/9/9/9/9/9/9/3K4R w - - 0 1").unwrap();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            pos.hash,
+            (
+                crate::tb::TbWdl::Win,
+                Some(1),
+                Some(Move::from_uci("i0i9").unwrap()),
+            ),
+        );
+        let tb_raw = crate::tb::Tablebase::encode_entries(&map);
+        let tb_pack = crate::pack::pack_asset(
+            crate::pack::PackAssetKind::Tablebase,
+            key_id,
+            &key,
+            &[2u8; 12],
+            &tb_raw,
+        );
+        let tb_path = dir.join("tb.xqpack");
+        std::fs::write(&tb_path, &tb_pack).unwrap();
+
+        let commands = format!(
+            "uci\nsetoption name OwnBook value true\nsetoption name EvalPack value {}\nsetoption name BookPack value {}\nsetoption name TablebasePack value {}\nisready\nposition fen 3ak4/9/9/9/9/9/9/9/9/3K4R w - - 0 1\ngo depth 2\nquit\n",
+            book_path.display(),
+            book_path.display(),
+            tb_path.display(),
+        );
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let resolver: PackKeyResolver = Arc::new(move |id| {
+            if id == key_id {
+                Ok(crate::pack::derive_tier1_key(&seed, id))
+            } else {
+                Err(format!("unknown key_id {id}"))
+            }
+        });
+        run_with_io_and_key_resolver(
+            io::Cursor::new(commands.into_bytes()),
+            SharedWriter(Arc::clone(&buf)),
+            Some(resolver),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("option name EvalPack type string"));
+        assert!(out.contains("option name BookPack type string"));
+        assert!(out.contains("option name TablebasePack type string"));
+        assert!(
+            out.contains("info string xqpack asset kind mismatch: expected nnue, got book"),
+            "EvalPack must reject book pack before loading:\n{out}"
+        );
+        assert!(out.contains("readyok"));
+        assert!(out.contains("bestmove i0i9"), "output was:\n{out}");
     }
 }

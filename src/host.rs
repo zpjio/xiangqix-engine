@@ -34,6 +34,7 @@ pub enum EngineOptionUpdate {
     TablebasePath(String),
     TablebaseBytes(Arc<[u8]>),
     LoadPackBytes { data: Arc<[u8]>, key: [u8; 32] },
+    AddTablebasePackBytes { data: Arc<[u8]>, key: [u8; 32] },
     Contempt(i32),
     ShowWdl(bool),
     ClearHash,
@@ -66,6 +67,16 @@ fn apply_option_to_engine(
         EngineOptionUpdate::TablebaseBytes(bytes) => engine.load_tablebase_bytes(bytes)?,
         EngineOptionUpdate::LoadPackBytes { data, key } => {
             engine.load_xqpack_bytes(&data, &key)?;
+        }
+        EngineOptionUpdate::AddTablebasePackBytes { data, key } => {
+            let (hdr, plain) = crate::pack::unpack_asset(&data, &key)?;
+            if hdr.asset_kind != crate::pack::PackAssetKind::Tablebase {
+                return Err(format!(
+                    "xqpack asset kind mismatch: expected tb, got {}",
+                    hdr.asset_kind.name()
+                ));
+            }
+            engine.add_tablebase_bytes(Arc::from(plain.as_slice()))?;
         }
         EngineOptionUpdate::Contempt(c) => engine.config.contempt = c.clamp(-100, 100),
         EngineOptionUpdate::ShowWdl(flag) => engine.config.show_wdl = flag,

@@ -607,6 +607,15 @@ impl SearchEngine {
         Ok(())
     }
 
+    /// Appends `.xqtb` shard(s) or an `XQTBB001` bundle onto the active tablebase in memory.
+    pub fn add_tablebase_bytes(&mut self, bytes: Arc<[u8]>) -> Result<(), String> {
+        let extra = crate::tb::Tablebase::from_bytes(bytes)?;
+        let mut combined = self.custom_tb.as_deref().cloned().unwrap_or_default();
+        combined.merge(extra);
+        self.custom_tb = Some(Arc::new(combined));
+        Ok(())
+    }
+
     /// Authenticates and decrypts a `.xqpack` v1 container strictly in memory (zero temp files)
     /// and loads the underlying NNUE, Book, or Tablebase asset directly into this engine.
     pub fn load_xqpack_bytes(
@@ -625,6 +634,35 @@ impl SearchEngine {
             }
         }
         Ok(hdr.asset_kind)
+    }
+
+    /// Reads a `.xqpack` file from `path`, verifies `expected_kind` (when provided) BEFORE
+    /// resolving the decryption key or mutating engine state, and loads the decrypted asset
+    /// strictly in memory.
+    pub fn load_xqpack_file<F>(
+        &mut self,
+        path: &str,
+        expected_kind: Option<crate::pack::PackAssetKind>,
+        resolve_key: F,
+    ) -> Result<crate::pack::PackHeader, String>
+    where
+        F: FnOnce(u32) -> Result<[u8; 32], String>,
+    {
+        let pack_bytes =
+            std::fs::read(path).map_err(|e| format!("failed to read xqpack '{path}': {e}"))?;
+        let hdr = crate::pack::inspect_pack_header(&pack_bytes)?;
+        if let Some(exp) = expected_kind {
+            if hdr.asset_kind != exp {
+                return Err(format!(
+                    "xqpack asset kind mismatch: expected {}, got {}",
+                    exp.name(),
+                    hdr.asset_kind.name()
+                ));
+            }
+        }
+        let key = resolve_key(hdr.key_id)?;
+        self.load_xqpack_bytes(&pack_bytes, &key)?;
+        Ok(hdr)
     }
 
     /// Evaluates `pos` in centipawns from `pos.side`'s perspective using the engine's active

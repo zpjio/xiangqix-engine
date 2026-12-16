@@ -28,6 +28,11 @@ pub const XQTB_VERSION: u32 = 1;
 pub const XQTB_HEADER_LEN: usize = 32;
 pub const XQTB_RECORD_LEN: usize = 12;
 
+/// Multi-shard `.xqtb` bundle container (`XQTBB001`) for single-`.xqpack` distribution.
+pub const XQTB_BUNDLE_MAGIC: &[u8; 8] = b"XQTBB001";
+pub const XQTB_BUNDLE_VERSION: u32 = 1;
+pub const XQTB_BUNDLE_HEADER_LEN: usize = 16;
+
 /// Decisive tablebase score placed cleanly below forced mate (`MATE_THRESHOLD`).
 pub const TB_WIN_SCORE: i32 = MATE_THRESHOLD - 1_000;
 
@@ -189,11 +194,118 @@ impl Tablebase {
         self.shards.iter().map(|s| s.record_count).sum()
     }
 
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn merge(&mut self, other: Tablebase) {
+        self.shards.extend(other.shards);
+    }
+
+    /// Loads either a single `.xqtb` shard or an `XQTBB001` multi-shard bundle from `data`.
     pub fn from_bytes(data: Arc<[u8]>) -> Result<Self, String> {
+        if data.len() >= XQTB_BUNDLE_MAGIC.len() && &data[0..8] == XQTB_BUNDLE_MAGIC {
+            if data.len() < XQTB_BUNDLE_HEADER_LEN {
+                return Err("xqtb bundle truncated header".into());
+            }
+            let ver = read_u32_le(&data, 8);
+            if ver != XQTB_BUNDLE_VERSION {
+                return Err(format!("unsupported xqtb bundle version {ver}"));
+            }
+            let shard_count = read_u32_le(&data, 12) as usize;
+            let mut cursor = XQTB_BUNDLE_HEADER_LEN;
+            let mut shards = Vec::with_capacity(shard_count);
+            for idx in 0..shard_count {
+                if cursor + 4 > data.len() {
+                    return Err(format!("xqtb bundle truncated at shard {idx} length"));
+                }
+                let len = read_u32_le(&data, cursor) as usize;
+                cursor += 4;
+                let end = cursor
+                    .checked_add(len)
+                    .ok_or_else(|| "xqtb bundle shard offset overflow".to_string())?;
+                if end > data.len() {
+                    return Err(format!("xqtb bundle truncated at shard {idx} payload"));
+                }
+                let shard_arc: Arc<[u8]> = Arc::from(&data[cursor..end]);
+                shards.push(TbShard::from_bytes(shard_arc)?);
+                cursor = end;
+            }
+            if cursor != data.len() {
+                return Err(format!(
+                    "xqtb bundle trailing bytes: parsed {cursor}, total {}",
+                    data.len()
+                ));
+            }
+            return Ok(Self { shards });
+        }
+
         let shard = TbShard::from_bytes(data)?;
         Ok(Self {
             shards: vec![shard],
         })
+    }
+
+    /// Packs all unique `*.xqtb` shards inside `dir` into an `XQTBB001` multi-shard bundle.
+    pub fn pack_bundle_from_dir<P: AsRef<Path>>(dir: P) -> Result<(Vec<u8>, usize), String> {
+        let p = dir.as_ref();
+        if !p.is_dir() {
+            return Err(format!("tablebase dir not found: '{}'", p.display()));
+        }
+        let mut paths: Vec<std::path::PathBuf> = fs::read_dir(p)
+            .map_err(|e| format!("failed to list tablebase dir '{}': {e}", p.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|ep| {
+                ep.is_file()
+                    && ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("xqtb"))
+            })
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("no *.xqtb shards found in '{}'", p.display()));
+        }
+
+        let mut unique_shards: Vec<Vec<u8>> = Vec::new();
+        let mut seen_hashes: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut total_payload = 0usize;
+
+        for ep in paths {
+            let bytes = fs::read(&ep)
+                .map_err(|e| format!("failed to read shard '{}': {e}", ep.display()))?;
+            let _ = TbShard::from_bytes(Arc::from(bytes.as_slice()))?;
+            let h = fnv1a64(&bytes);
+            let is_dup = seen_hashes
+                .get(&h)
+                .is_some_and(|idxs| idxs.iter().any(|&i| unique_shards[i] == bytes));
+            if is_dup {
+                continue;
+            }
+            let idx = unique_shards.len();
+            total_payload = total_payload
+                .checked_add(4 + bytes.len())
+                .ok_or_else(|| "xqtb bundle size overflow".to_string())?;
+            unique_shards.push(bytes);
+            seen_hashes.entry(h).or_default().push(idx);
+        }
+
+        let count_u32 = u32::try_from(unique_shards.len())
+            .map_err(|_| "xqtb bundle shard count overflow".to_string())?;
+        let mut out = Vec::with_capacity(XQTB_BUNDLE_HEADER_LEN + total_payload);
+        out.extend_from_slice(XQTB_BUNDLE_MAGIC);
+        out.extend_from_slice(&XQTB_BUNDLE_VERSION.to_le_bytes());
+        out.extend_from_slice(&count_u32.to_le_bytes());
+        for shard in &unique_shards {
+            let len_u32 = u32::try_from(shard.len())
+                .map_err(|_| "xqtb shard length exceeds u32".to_string())?;
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.extend_from_slice(shard);
+        }
+        Ok((out, unique_shards.len()))
     }
 
     pub fn add_bytes(&mut self, data: Arc<[u8]>) -> Result<(), String> {
@@ -306,5 +418,54 @@ mod tests {
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
         assert!(Tablebase::from_bytes(Arc::from(corrupted)).is_err());
+    }
+
+    #[test]
+    fn xqtb_bundle_pack_unpack_and_xqpack_roundtrip() {
+        let pos1 = Position::from_fen("3ak4/9/9/9/9/9/9/9/9/3K4R w - - 0 1").unwrap();
+        let mut m1 = BTreeMap::new();
+        m1.insert(
+            pos1.hash,
+            (TbWdl::Win, Some(1), Some(Move::from_uci("i0i9").unwrap())),
+        );
+        let b1 = Tablebase::encode_entries(&m1);
+
+        let pos2 = Position::from_fen("4k4/9/9/9/9/9/9/9/9/3K4R w - - 0 1").unwrap();
+        let mut m2 = BTreeMap::new();
+        m2.insert(pos2.hash, (TbWdl::Win, Some(2), None));
+        let b2 = Tablebase::encode_entries(&m2);
+
+        let dir = std::env::temp_dir().join(format!(
+            "xqtb_bundle_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.xqtb"), &b1).unwrap();
+        fs::write(dir.join("b.xqtb"), &b2).unwrap();
+        fs::write(dir.join("dup.xqtb"), &b1).unwrap();
+
+        let (bundle_bytes, count) = Tablebase::pack_bundle_from_dir(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(count, 2);
+
+        let key = crate::pack::derive_dev_key();
+        let packed = crate::pack::pack_asset(
+            crate::pack::PackAssetKind::Tablebase,
+            0,
+            &key,
+            &[9u8; 12],
+            &bundle_bytes,
+        );
+        let (hdr, plain) = crate::pack::unpack_asset(&packed, &key).unwrap();
+        assert_eq!(hdr.asset_kind, crate::pack::PackAssetKind::Tablebase);
+
+        let tb = Tablebase::from_bytes(Arc::from(plain.as_slice())).unwrap();
+        assert_eq!(tb.shard_count(), 2);
+        assert_eq!(tb.len_entries(), 2);
+        assert_eq!(tb.probe(&pos1).unwrap().wdl, TbWdl::Win);
+        assert_eq!(tb.probe(&pos2).unwrap().dtc, Some(2));
     }
 }

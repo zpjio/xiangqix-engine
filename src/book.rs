@@ -317,6 +317,18 @@ impl OpeningBook {
         Ok(count)
     }
 
+    /// Loads a `.xqbook` v1 binary opening book directly from an encrypted `.xqpack` container.
+    pub fn from_xqpack_bytes(pack_bytes: &[u8], key: &[u8; 32]) -> Result<Self, String> {
+        let (hdr, plain) = crate::pack::unpack_asset(pack_bytes, key)?;
+        if hdr.asset_kind != crate::pack::PackAssetKind::Book {
+            return Err(format!(
+                "xqpack asset kind mismatch: expected book, got {}",
+                hdr.asset_kind.name()
+            ));
+        }
+        Self::from_binary_bytes(Arc::from(plain.as_slice()))
+    }
+
     /// Loads an opening book file. Automatically detects `.xqbook` v1 binary files by magic
     /// header; otherwise parses text format:
     /// 1. `<fen> | <uci_move> [weight]`
@@ -493,5 +505,20 @@ mod tests {
 
         // Truncated payload must be rejected
         assert!(OpeningBook::from_binary_bytes(Arc::from(&bytes[..20])).is_err());
+    }
+
+    #[test]
+    fn xqbook_from_xqpack_roundtrip_and_kind_guard() {
+        let builtin = OpeningBook::init_builtin();
+        let raw = builtin.to_binary_bytes();
+        let key = crate::pack::derive_dev_key();
+        let packed_book =
+            crate::pack::pack_asset(crate::pack::PackAssetKind::Book, 0, &key, &[3u8; 12], &raw);
+        let loaded = OpeningBook::from_xqpack_bytes(&packed_book, &key).unwrap();
+        assert_eq!(loaded.len_entries(), builtin.len_entries());
+
+        let packed_wrong_kind =
+            crate::pack::pack_asset(crate::pack::PackAssetKind::Nnue, 0, &key, &[4u8; 12], &raw);
+        assert!(OpeningBook::from_xqpack_bytes(&packed_wrong_kind, &key).is_err());
     }
 }

@@ -59,7 +59,8 @@ fn print_help() {
     println!("  xiangqix-engine explain [--fen <fen>] [--move <uci>] [--depth D] [--evalfile <net.xqnn>] [--json]");
     println!("  xiangqix-engine book-build --in <lines.txt> --out <book.xqbook>");
     println!("  xiangqix-engine book-probe [--book <book.xqbook>] [--fen <fen>]");
-    println!("  xiangqix-engine pack-build --kind nnue|book|tb --in <raw> --out <asset.xqpack> --key-hex <64hex> [--key-id N]");
+    println!("  xiangqix-engine pack-build --kind nnue|book|tb --in <raw_or_tb_dir> --out <asset.xqpack> (--key-hex <64hex> | --seed-hex <64hex>) [--key-id N] [--nonce-hex <24hex>]");
+    println!("  xiangqix-engine pack-derive-key --seed-hex <64hex> --key-id N");
     println!("  xiangqix-engine pack-inspect --in <asset.xqpack>");
     println!(
         "  xiangqix-engine pack-dual --big <big.xqnn> --small <small.xqnn> --out <dual_v4.xqnn>"
@@ -421,15 +422,11 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let Some(input) = parse_flag(&args[1..], "--in") else {
-                eprintln!("error: missing --in <raw_file>");
+                eprintln!("error: missing --in <raw_file_or_tb_dir>");
                 return ExitCode::FAILURE;
             };
             let Some(output) = parse_flag(&args[1..], "--out") else {
                 eprintln!("error: missing --out <asset.xqpack>");
-                return ExitCode::FAILURE;
-            };
-            let Some(key_hex) = parse_flag(&args[1..], "--key-hex") else {
-                eprintln!("error: missing --key-hex <64-char hex key>");
                 return ExitCode::FAILURE;
             };
             let key_id = parse_flag(&args[1..], "--key-id")
@@ -442,27 +439,68 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let key = match xiangqix_engine::parse_key_hex(&key_hex) {
-                Ok(k) => k,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
+            let key = if let Some(key_hex) = parse_flag(&args[1..], "--key-hex") {
+                match xiangqix_engine::parse_key_hex(&key_hex) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
+            } else if let Some(seed_hex) = parse_flag(&args[1..], "--seed-hex") {
+                let seed = match xiangqix_engine::parse_key_hex(&seed_hex) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: invalid --seed-hex: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                xiangqix_engine::derive_tier1_key(&seed, key_id)
+            } else if key_id == xiangqix_engine::KEY_ID_DEV {
+                xiangqix_engine::derive_dev_key()
+            } else {
+                eprintln!("error: missing --key-hex <64hex> or --seed-hex <64hex>");
+                return ExitCode::FAILURE;
             };
-            let raw = match std::fs::read(&input) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("error: failed to read '{input}': {e}");
-                    return ExitCode::FAILURE;
+
+            let raw = if kind == xiangqix_engine::PackAssetKind::Tablebase
+                && std::path::Path::new(&input).is_dir()
+            {
+                match xiangqix_engine::Tablebase::pack_bundle_from_dir(&input) {
+                    Ok((bundle, shards)) => {
+                        eprintln!("bundled {shards} unique .xqtb shards from '{input}'");
+                        bundle
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to bundle tablebase dir '{input}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                match std::fs::read(&input) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("error: failed to read '{input}': {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             };
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let mut nonce = [0u8; 12];
-            nonce[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
-            nonce[8..12].copy_from_slice(&key_id.to_le_bytes());
+            let nonce = if let Some(nonce_hex) = parse_flag(&args[1..], "--nonce-hex") {
+                match xiangqix_engine::parse_nonce_hex(&nonce_hex) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("error: invalid --nonce-hex: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                let salt = nanos ^ ((std::process::id() as u128) << 64);
+                xiangqix_engine::derive_pack_nonce(kind, key_id, &raw, salt)
+            };
             let packed = xiangqix_engine::pack_asset(kind, key_id, &key, &nonce, &raw);
             if let Err(e) = std::fs::write(&output, &packed) {
                 eprintln!("error: failed to write '{output}': {e}");
@@ -477,6 +515,32 @@ fn main() -> ExitCode {
                 kind.name(),
                 key_id
             );
+        }
+        Some("pack-derive-key") => {
+            let Some(seed_hex) = parse_flag(&args[1..], "--seed-hex") else {
+                eprintln!("error: missing --seed-hex <64-char hex seed>");
+                return ExitCode::FAILURE;
+            };
+            let Some(key_id_s) = parse_flag(&args[1..], "--key-id") else {
+                eprintln!("error: missing --key-id <u32>");
+                return ExitCode::FAILURE;
+            };
+            let Ok(key_id) = key_id_s.parse::<u32>() else {
+                eprintln!("error: invalid --key-id '{key_id_s}'");
+                return ExitCode::FAILURE;
+            };
+            let seed = match xiangqix_engine::parse_key_hex(&seed_hex) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let derived = xiangqix_engine::derive_tier1_key(&seed, key_id);
+            for b in derived {
+                print!("{b:02x}");
+            }
+            println!();
         }
         Some("pack-inspect") => {
             let Some(input) = parse_flag(&args[1..], "--in") else {
