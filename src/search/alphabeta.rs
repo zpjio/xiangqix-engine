@@ -246,6 +246,7 @@ impl WorkerPool {
                 let tid = self.handles.len() + 1;
                 let shared = Arc::clone(&self.shared);
                 let handle = thread::spawn(move || {
+                    lower_current_thread_priority();
                     let mut state = WorkerState::new();
                     let mut last_job_id = init_job_id;
                     let mut last_clear_epoch = init_clear;
@@ -389,6 +390,68 @@ impl WorkerPool {
     fn bump_finny_reset_epoch(&mut self) {
         let mut guard = self.shared.0.lock().expect("pool lock");
         guard.finny_epoch = guard.finny_epoch.wrapping_add(1);
+    }
+
+    /// Shuts down and joins idle helper threads, releasing per-worker Finny/history
+    /// allocations. Subsequent searches lazily respawn workers as needed.
+    fn release_workers(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let (lock, job_cv, _) = &*self.shared;
+            let mut guard = lock.lock().expect("pool lock");
+            guard.shutdown = true;
+            job_cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+        let mut guard = self.shared.0.lock().expect("pool lock");
+        guard.shutdown = false;
+        guard.active_helpers = 0;
+        guard.pending = 0;
+        guard.job = None;
+        guard.results.clear();
+    }
+}
+
+/// Lowers the calling OS thread's scheduling priority so background engine search
+/// threads yield cleanly to UI, screen-capture, and vision-recognition threads on
+/// lower-core machines without adding external crate dependencies.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn lower_current_thread_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        // QOS_CLASS_UTILITY = 0x11: energy-efficient compute tier below user-interactive
+        // and user-initiated threads (UI / capture / vision).
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut core::ffi::c_void, n_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn nice(inc: i32) -> i32;
+        }
+        unsafe {
+            let _ = nice(5);
+        }
     }
 }
 
@@ -708,6 +771,12 @@ impl SearchEngine {
         self.main_state.small_finny.reset();
         self.main_state.last_nnue_ptr = 0;
         self.worker_pool.bump_clear_epoch();
+    }
+
+    /// Releases idle SMP helper threads and their per-thread NNUE/history buffers
+    /// while keeping the transposition table and loaded NNUE weights warm.
+    pub fn release_idle_workers(&mut self) {
+        self.worker_pool.release_workers();
     }
 
     pub fn search<F>(
