@@ -419,6 +419,7 @@ impl WorkerPool {
 /// Lowers the calling OS thread's scheduling priority so background engine search
 /// threads yield cleanly to UI, screen-capture, and vision-recognition threads on
 /// lower-core machines without adding external crate dependencies.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn lower_current_thread_priority() {
     #[cfg(target_os = "macos")]
     {
