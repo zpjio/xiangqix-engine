@@ -188,6 +188,7 @@ mod threaded {
             reply: mpsc::Sender<Result<MoveReview, String>>,
         },
         NewGame,
+        ReleaseWorkers,
         Sync(mpsc::Sender<()>),
         Shutdown,
     }
@@ -229,6 +230,7 @@ mod threaded {
             let worker = thread::Builder::new()
                 .name("xiangqix-embedded-host".to_string())
                 .spawn(move || {
+                    crate::search::alphabeta::lower_current_thread_priority();
                     let mut engine = SearchEngine::new(config);
                     while let Ok(cmd) = rx.recv() {
                         match cmd {
@@ -269,6 +271,7 @@ mod threaded {
                                 let _ = reply.send(res);
                             }
                             HostCmd::NewGame => engine.clear_hash(),
+                            HostCmd::ReleaseWorkers => engine.release_idle_workers(),
                             HostCmd::Sync(ack) => {
                                 let _ = ack.send(());
                             }
@@ -328,6 +331,12 @@ mod threaded {
         pub fn new_game(&self) -> Result<(), String> {
             self.stop();
             self.send_cmd(HostCmd::NewGame)
+        }
+
+        /// Cancels any running search and releases idle SMP helper threads/buffers.
+        pub fn release_idle_workers(&self) -> Result<(), String> {
+            self.stop();
+            self.send_cmd(HostCmd::ReleaseWorkers)
         }
 
         /// Waits until all queued commands on the worker thread have completed.
@@ -512,6 +521,34 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(3))
             .expect("infinite search stopped promptly");
         assert!(!stopped_out.bestmove.is_none());
+
+        // Verify SMP helper release and subsequent multi-threaded search with soft budget.
+        host.apply_option(EngineOptionUpdate::Threads(2)).unwrap();
+        let _ = host
+            .search_blocking(
+                Position::startpos(),
+                SearchLimits {
+                    depth: Some(4),
+                    movetime_ms: Some(300),
+                    soft_movetime_ms: Some(120),
+                    ..SearchLimits::default()
+                },
+                |_| {},
+            )
+            .expect("smp search before release succeeds");
+        host.release_idle_workers().unwrap();
+        host.sync().unwrap();
+        let after = host
+            .search_blocking(
+                Position::startpos(),
+                SearchLimits {
+                    depth: Some(4),
+                    ..SearchLimits::default()
+                },
+                |_| {},
+            )
+            .expect("smp search after release succeeds");
+        assert!(!after.bestmove.is_none());
 
         host.shutdown();
     }

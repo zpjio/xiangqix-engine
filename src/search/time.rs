@@ -12,6 +12,9 @@ pub struct SearchLimits {
     pub depth: Option<u32>,
     pub mate: Option<u32>,
     pub movetime_ms: Option<u64>,
+    /// Optional soft time target (ms) for budgeted analysis so stable positions
+    /// can converge early via `should_stop_soft_scaled` before hitting `movetime_ms`.
+    pub soft_movetime_ms: Option<u64>,
     pub nodes: Option<u64>,
     pub infinite: bool,
     pub ponder: bool,
@@ -53,7 +56,11 @@ impl TimeManager {
             (None, None)
         } else if let Some(mt) = limits.movetime_ms {
             let hard = mt.saturating_sub(overhead.min(mt / 4)).max(5);
-            (Some(hard), Some(hard))
+            let soft = limits
+                .soft_movetime_ms
+                .map(|s| s.clamp(5, hard))
+                .unwrap_or(hard);
+            (Some(soft), Some(hard))
         } else {
             let (rem_opt, inc_opt) = match side {
                 Color::Red => (limits.wtime_ms, limits.winc_ms),
@@ -235,5 +242,21 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(55));
         assert!(tm.should_stop_hard(0, 0, &stop));
+    }
+
+    #[test]
+    fn soft_movetime_enables_early_convergence() {
+        let stop = AtomicBool::new(false);
+        let limits = SearchLimits {
+            movetime_ms: Some(150),
+            soft_movetime_ms: Some(30),
+            ..SearchLimits::default()
+        };
+        let tm = TimeManager::new(&limits, Color::Red, 64, None);
+        assert!(!tm.should_stop_soft_scaled(2, 0, &stop, 100));
+        std::thread::sleep(Duration::from_millis(40));
+        // Soft budget reached (30ms * 100% <= 40ms), while hard budget (150ms) is not.
+        assert!(tm.should_stop_soft_scaled(4, 0, &stop, 100));
+        assert!(!tm.should_stop_hard(0, 0, &stop));
     }
 }
